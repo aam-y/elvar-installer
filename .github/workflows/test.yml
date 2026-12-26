@@ -1,0 +1,25 @@
+name: test
+
+# Installs Elvar as a customer does, on macOS and Windows. No secret and no live service.
+# A push alone starts it, and only Elvar can push here: a pull request starts nothing.
+on: push
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, python: python3 }
+          - { os: windows-latest, python: python }
+    name: install-${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: ${{ matrix.python }} test/run.py
