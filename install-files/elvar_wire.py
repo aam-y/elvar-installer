@@ -31,7 +31,10 @@ to. macOS, Linux and Windows; stdlib only, Python 3.9 or later. Per tool:
                   (Both adapters ask the same decision core as the Claude Code hook.
                   On Windows they are not built yet: seen, not connected.)
   Cursor          ~/.cursor/mcp.json                      `mcpServers.elvar`
-  Codex CLI       $CODEX_HOME/config.toml (~/.codex)      `[mcp_servers.elvar]`, in a marked block
+  Codex CLI       $CODEX_HOME/config.toml (~/.codex)      `[mcp_servers.elvar]`, in a marked block. And on
+                  macOS and Linux, cooperating: hooks.json beside it, entries that run elvar_harness.py
+                  on each event, once this machine is connected. Codex runs none of them until the
+                  person trusts them there (/hooks), so until then it is said to be connected, no more.
   Gemini CLI      ~/.gemini/settings.json                 `mcpServers.elvar`
   Claude Desktop  macOS ~/Library/Application Support/Claude/claude_desktop_config.json,
                   Windows %APPDATA%\\Claude\\claude_desktop_config.json   `mcpServers.elvar`.
@@ -206,6 +209,8 @@ class Tool:
         self.id, self.name, self.seen, self.fmt = tid, name, seen, fmt
         self.path, self.folder, self.why = path, folder, why
         self.part_of = part_of  # a tool's second config, which goes in and out with the first
+        # the company's tools for Claude Code: only with a gateway, in a file Claude Code writes all the time
+        self.company = part_of == "claude-code"
 
 
 def tools(c: Ctx):
@@ -224,6 +229,9 @@ def tools(c: Ctx):
     codex = os.path.expanduser(os.environ.get("CODEX_HOME", "").strip() or c.p(".codex"))
     out.append(Tool("codex", "Codex CLI", seen=os.path.isdir(codex) or c.which("codex"),
                     fmt="toml", folder=codex, path=os.path.join(codex, "config.toml")))
+    if not w:  # the adapter is not built for Windows yet
+        out.append(Tool("codex-hooks", "Codex CLI hooks", seen=os.path.isdir(codex), fmt="codex", folder=codex,
+                        path=os.path.join(codex, "hooks.json"), part_of="codex"))
     gem = c.p(".gemini")
     out.append(Tool("gemini", "Gemini CLI", seen=os.path.isdir(gem) or c.which("gemini"),
                     fmt="json", folder=gem, path=os.path.join(gem, "settings.json")))
@@ -413,7 +421,7 @@ def _mcp(c, t, mode, state):
         return ((say["would"], say["would_why"] % where)
                 if mode == "wire" else ("would remove", say["gone_why"] % where))
     # ~/.claude.json is Claude Code's own record of its work, written all the time: a copy is soon old, and private
-    backup = _backup(t.path) if existed and not t.part_of else None
+    backup = _backup(t.path) if existed and not t.company else None
     _write(t.path, new, existed)
     if mode == "wire":
         keep = prev and prev.get("original") and cur_sha == prev.get("sha256")
@@ -487,10 +495,27 @@ def _found(c, t) -> bool:
         and (t.fmt not in edits.GOVERNS or edits.asks_first(t.fmt, raw))
 
 
+CODEX_REQUIREMENTS = "/etc/codex/requirements.toml"  # a company's, over every person's own settings
+
+
+def _waits(t):
+    """Why Codex does not run the hook that is in this config of its, or None: it does, or it is another tool's."""
+    if t.fmt != "codex":
+        return None
+    texts = []
+    for path in (os.path.join(t.folder, "config.toml"), CODEX_REQUIREMENTS):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                texts.append(f.read())
+        except OSError:
+            texts.append("")
+    return edits.codex_waits(edits.read(t.path), t.path, *texts)
+
+
 def report(c, why):
     """Each tool found, as it stands now: `why` holds what a run could not do, by tool."""
-    rows = []
-    for t in tools(c):
+    rows, every = [], tools(c)
+    for t in every:
         if t.part_of or (c.only and t.id != c.only) or not (t.seen or (t.fmt == "hook" and _hook_on(c, t))):
             continue
         gives = None if t.why else "cooperating" if t.fmt in edits.GOVERNS or t.fmt == "hook" else "connected"
@@ -499,8 +524,16 @@ def report(c, why):
             state = "cannot" if t.why else gives if _found(c, t) else "off"
         except edits.Refused as e:
             state, reason = "unknown", c.plain(e)
+        gap = why.get(t.id + "-tools")
+        for hooks in [x for x in every if x.fmt == "codex" and x.part_of == t.id]:
+            try:
+                gap = _waits(hooks) if _found(c, hooks) else why.get(hooks.id)
+                if gap is None and _found(c, hooks):
+                    state = gives = "cooperating"
+            except edits.Refused as e:
+                gap = c.plain(e)
         rows.append({"id": t.id, "name": t.name, "state": state, "gives": gives,
-                     "why": reason if state != gives else why.get(t.id + "-tools")})
+                     "why": reason if state != gives else gap})
     return rows
 
 
@@ -511,9 +544,9 @@ def run(c: Ctx, mode: str):
     every = tools(c)
     for t in every:
         mode = "status" if c.refresh and _whose(t) != (True, False) else asked
-        if c.only not in (None, t.id, t.part_of) or (t.part_of and mode == "wire" and not c.gateway):
+        if c.only not in (None, t.id, t.part_of) or (t.company and mode == "wire" and not c.gateway):
             continue
-        if t.part_of and mode == "wire" and not c.dry and not any(_found(c, w) for w in every if w.id == t.part_of):
+        if t.company and mode == "wire" and not c.dry and not any(_found(c, w) for w in every if w.id == t.part_of):
             continue  # the company's tools only where each call is asked first
         if t.fmt == "hook":
             shown = t.seen or _hook_on(c, t)
@@ -536,8 +569,11 @@ def run(c: Ctx, mode: str):
                              c.shown(t.path) if found else c.again))
             else:
                 rows.append((t.name,) + _mcp(c, t, mode, state))
-                if mode == "wire" and not t.part_of:
+                if mode == "wire" and not t.company:
                     why[t.id] = rows[-1][-1]
+            waits = _waits(t) if rows[-1][1] == SAY["gov"]["on"] else None
+            if waits:
+                rows[-1] = (t.name, "waiting for you", waits)
         except edits.Refused as e:
             why[t.id] = c.plain(e)
             rows.append((t.name, "not wired", why[t.id]))
@@ -566,7 +602,7 @@ def run(c: Ctx, mode: str):
 
 def _still_names(c, t, now) -> bool:
     """Whether this config still names Elvar. ~/.claude.json also holds what was typed and done, which may."""
-    if t.part_of:
+    if t.company:
         try:
             return _found(c, t)
         except edits.Refused:

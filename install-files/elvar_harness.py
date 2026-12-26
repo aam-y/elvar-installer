@@ -7,7 +7,7 @@ in is ever on its import path.
 
     python3 -I elvar_harness.py <harness> <event>   < that harness's own event JSON
 
-    harness   kimi-code | mimo-code
+    harness   kimi-code | mimo-code | codex
     event     session-start | pre | post | post-failure | prompt | session-end
 
 ONE DECISION CORE, A THIN ADAPTER PER HARNESS. Every decision is
@@ -33,12 +33,20 @@ exits with anything but 0 or 2 (its runHook, read in the 2.5.3 binary). So `elva
 failure of its own on `pre` into exit 2. The MiMo plugin refuses a call whenever this file exits
 non-zero, prints no answer it can read, or does not answer in time.
 
+CODEX takes Kimi Code's answers: exit 2 and the reason on stderr. Measured on 0.180.0 on 26 Dec 2026: it runs
+the call on an `ask`, on any other exit and on a hook that runs out of time, unless the entry says
+`onFailure: "block"`, which `elvar wire` writes. One `apply_patch` call can change many files, and the
+business's Rules read one path at a time, so each file is asked about as a write of its own and the patch
+runs only if every one may. Its PostToolUse does not say whether the call failed, so the record says `ran`.
+
 WHAT A REPOSITORY CANNOT DO. The core refuses ELVAR_GOVERNED=off when a Claude Code settings file
-sets it, because Claude Code merges a repository's `env` into the hook's. Neither harness here has
+sets it, because Claude Code merges a repository's `env` into the hook's. No harness here has
 a repository-level setting this file could scan the same way, so it never honours the variable at
-all: under Kimi Code and MiMo Code, governance is on until a person runs `elvar unwire` (which a
+all: under each of them, governance is on until a person runs `elvar unwire` (which a
 governed agent's own call to it is asked about first), and a session that starts with the
-variable set is told so. The harness's name is this file's argument, written by `elvar wire`,
+variable set is told so. Codex has one this file cannot see: a trusted folder's own .codex/config.toml with
+`[features] hooks = false` stops it running any hook there, over the person's own setting (measured on 0.180.0 on
+26 Dec 2026). Only a company's requirements.toml is above it (codex/requirements.toml). The harness's name is this file's argument, written by `elvar wire`,
 never a field of the event or the environment.
 """
 from __future__ import annotations
@@ -48,8 +56,10 @@ import io
 import json
 import os
 import sys
+import time
+import unicodedata
 
-HARNESSES = {"kimi-code": "Kimi Code", "mimo-code": "MiMo Code"}
+HARNESSES = {"kimi-code": "Kimi Code", "mimo-code": "MiMo Code", "codex": "Codex"}
 CORE = "elvar_agent_hook.py"
 EVENT_MAX = 8 * 1024 * 1024
 HARNESS_SUFFIX = ".harness"
@@ -57,7 +67,7 @@ HARNESS_SUFFIX = ".harness"
 # Each harness's tool names, as Claude Code's, so one business's rules (written against Claude
 # Code's names: the policy's classes match a tool by name and a field by name) apply to every
 # harness alike. A name not here keeps the harness's own. Captured from each harness's own tool
-# list (Kimi Code 2.5.3, MiMo Code 0.1.17), so a new tool in a later version is matched by the
+# list (Kimi Code 2.5.3, MiMo Code 0.1.17, Codex 0.180.0), so a new tool in a later version is matched by the
 # business's `unmatched` class until it is added here.
 TOOLS = {
     "kimi-code": {"FetchURL": "WebFetch"},
@@ -66,6 +76,7 @@ TOOLS = {
         "grep": "Grep", "notebook_edit": "NotebookEdit", "webfetch": "WebFetch",
         "websearch": "WebSearch", "task": "Task", "skill": "Skill", "todowrite": "TodoWrite",
     },
+    "codex": {"update_plan": "TodoWrite", "spawn_agent": "Task", "view_image": "Read"},
 }
 # A field Claude Code names otherwise, added beside the harness's own (never in its place), so a
 # rule on `file_path` matches and the core's target is the path. Keyed by the Claude Code name.
@@ -73,7 +84,23 @@ FIELDS = {
     "kimi-code": {"Read": {"path": "file_path"}, "Write": {"path": "file_path"},
                   "Edit": {"path": "file_path"}},
     "mimo-code": {},
+    "codex": {"Read": {"path": "file_path"}},
 }
+# Codex's patch headers that name a file, and the Claude Code tool each is. Codex reads a header with the
+# spaces around it taken off, so a line of a file's own that looks like one is asked about too: one file
+# too many, never one too few.
+PATCH_FILES = (("*** Add File: ", "Write"), ("*** Update File: ", "Edit"), ("*** Delete File: ", "Edit"),
+               ("*** Move to: ", "Edit"))
+# What Codex takes off a header line: Rust's trim(), not Python's strip(), which also takes \x1c to \x1f.
+TRIMMED = ("\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+           "\u2028\u2029\u202f\u205f\u3000")
+UNREADABLE = ("Elvar: a file name in this patch holds a control or separator character, so it cannot be "
+              "checked and the patch is refused")
+# No file of a patch is asked about after this: with the core's own ceiling of 20 s for the last one, the
+# answer still comes before the 60 s at which the harness gives up on the hook.
+PATCH_ASK_S = 35
+# Codex gives a SessionEnd hook 3 s at most, and ends it there.
+SESSION_END_S = 2
 CANNOT_ASK = ("%s cannot put a call to the person at the keyboard from a hook, so Elvar refuses "
               "a call Claude Code would ask about: ")
 OFF_NOT_HONOURED = ("Elvar stays on: ELVAR_GOVERNED=off is not honoured in %s, where "
@@ -123,9 +150,108 @@ def translate(harness: str, native: dict) -> dict:
         out = {"session_id": inp.get("sessionID"), "cwd": native.get("directory"),
                "tool_name": tool, "tool_input": tool_input, "tool_use_id": inp.get("callID"),
                "model": native.get("model")}
+    elif harness == "codex":
+        # Codex sends Claude Code's own names, and the model on every event but the last. A tool's input
+        # can be a plain string.
+        tool, tool_input = _tool(harness, native.get("tool_name"), native.get("tool_input"))
+        if tool_input is not None and not isinstance(tool_input, dict):
+            tool_input = {"input": tool_input}
+        if tool == "Read" and isinstance(tool_input.get("file_path"), str):
+            tool_input["file_path"] = _whole(native.get("cwd"), tool_input["file_path"])
+        out = {"session_id": native.get("session_id"), "cwd": native.get("cwd"), "tool_name": tool,
+               "tool_input": tool_input, "tool_use_id": native.get("tool_use_id"),
+               "model": native.get("model"), "reason": native.get("reason")}
     else:
         raise ValueError("unknown harness")
     return {k: v for k, v in out.items() if v is not None}
+
+
+def _whole(cwd, path: str) -> str:
+    """The path with the folder it is read from: `main.tf`, written in `infra/`, is a write in `infra/`."""
+    return os.path.join(cwd, path) if isinstance(cwd, str) and cwd else path
+
+
+class Unreadable(ValueError):
+    """A patch names a file that cannot be passed on as Codex will read it."""
+
+
+def _named(patch: str):
+    """(tool, name) for each header of a patch, the lines cut as Codex cuts them: at "\\n" alone. Python's
+    splitlines() also cuts at U+2028 and others, which would ask about half of a name and let the whole of it be
+    written. What stands before a name is part of it."""
+    for line in patch.split("\n"):
+        line = line.strip(TRIMMED)
+        for header, tool in PATCH_FILES:
+            if line.startswith(header):
+                name = line[len(header):]
+                if any(c != " " and (unicodedata.category(c) == "Cc" or unicodedata.category(c)[0] == "Z")
+                       for c in name):
+                    raise Unreadable(UNREADABLE)
+                yield tool, name
+
+
+def calls(harness: str, payload: dict) -> list:
+    """The calls to ask about: the one the harness is making or, for a patch, a write of each file in it.
+    Each carries the whole patch, so an approval of one file is for this patch and no other. A patch that
+    names no file Elvar can read is a write with no path, which the Rules hold where an area is set."""
+    if harness != "codex" or payload.get("tool_name") != "apply_patch":
+        return [payload]
+    patch = payload.get("tool_input", {}).get("command")
+    files = []
+    for tool, name in _named(patch) if isinstance(patch, str) else ():
+        found = (tool, _whole(payload.get("cwd"), name))
+        if found not in files:
+            files.append(found)
+    if not files:
+        return [dict(payload, tool_name="Edit")]
+    out = [dict(payload, tool_name=tool, tool_input={"file_path": path, "patch": patch})
+           for tool, path in files]
+    call_id = payload.get("tool_use_id")
+    if len(out) > 1 and isinstance(call_id, str):
+        for n, call in enumerate(out, 1):
+            call["tool_use_id"] = "%s#%d" % (call_id[:120], n)
+    return out
+
+
+def _reason(reasons: list, asked: int):
+    """What the agent reads: the one reason there is, or for a patch each reason with its files."""
+    by_why = {}
+    for path, why in reasons:
+        by_why.setdefault(why, []).append(path)
+    if len(by_why) < 2 and len(reasons) in (0, asked):
+        return next(iter(by_why), None)
+    lines = ["%s: %s" % (", ".join(paths), why) if None not in paths else why for why, paths in by_why.items()]
+    return ("Elvar: this patch changes %d files and none of it was applied. Make the same patch again only "
+            "once every file named here may be changed.\n%s" % (asked, "\n".join(lines)))
+
+
+def ask(core, harness: str, event: str, asked: list):
+    """(blocked, reason, notice) for all of `asked`. Every one is put to the core even after a refusal: the
+    files of a patch that need an approval are then all waiting for it at once."""
+    started, reasons, notices = time.monotonic(), [], []
+    for n, call in enumerate(asked):
+        if n and time.monotonic() - started > PATCH_ASK_S:
+            left = len(asked) - n
+            cfg = core._config()
+            if event != "pre" or (cfg is not None and core._watching(cfg)):
+                core._add_dropped(core._state_dir(), left)  # it runs; the record says how many it lacks
+            else:
+                reasons.append((None, "Elvar: there was no time to check %d of its %d files, so it is "
+                                      "refused; make a smaller patch" % (left, len(asked))))
+            break
+        core.CUT_DROPS[0] = len(asked) - n - 1  # what a watching business's cutoff would leave unrecorded
+        code, objs = run_core(core, harness, event, call)
+        blocked, reason, notice = answer(harness, code, objs)
+        if blocked:
+            reasons.append((call.get("tool_input", {}).get("file_path"), reason))
+        if notice and notice not in notices:
+            notices.append(notice)
+    if event == "pre" and reasons:
+        # Refused here, an `ask` and a failed core too, so none of it runs: its post-failure (Kimi Code
+        # fires one) must not close its hold. The core marks only its own denies.
+        for call in asked:
+            core._remember_refused(call)
+    return bool(reasons), _reason(reasons, len(asked)), "\n".join(notices)
 
 
 def _remember_model(core, payload: dict) -> None:
@@ -188,13 +314,13 @@ def answer(harness: str, code: int, objs: list):
 
 
 def _say(harness: str, event: str, blocked: bool, reason, notice: str) -> int:
-    if harness == "kimi-code":
+    if harness in ("kimi-code", "codex"):
         if blocked:
             sys.stderr.write((reason or "Elvar: refused") + ("\n" + notice if notice else "")
                              + "\n")
             return 2
         if notice:
-            sys.stdout.write(json.dumps({"message": notice}) + "\n")
+            sys.stdout.write(json.dumps({"systemMessage" if harness == "codex" else "message": notice}) + "\n")
         return 0
     out = {"decision": "deny" if blocked else "allow"}
     if blocked:
@@ -225,19 +351,19 @@ def main(argv: list) -> int:
         if core._is_off(os.environ.pop("ELVAR_GOVERNED", None)) and event == "session-start":
             notices.append(OFF_NOT_HONOURED % HARNESSES[harness])
         _remember_model(core, payload)
-        code, objs = run_core(core, harness, event, payload)
-        blocked, reason, notice = answer(harness, code, objs)
-        if event == "pre" and blocked:
-            # Refused here, an `ask` and a failed core too, so it never runs: its post-failure
-            # (Kimi Code fires one) must not close its hold. The core marks only its own denies.
-            core._remember_refused(payload)
+        if harness == "codex":
+            core.RAN[0] = "ran"
+            if event == "session-end":
+                core.TIMEOUT_RANGE_S = (core.TIMEOUT_RANGE_S[0], SESSION_END_S)
+        blocked, reason, notice = ask(core, harness, event, calls(harness, payload))
         notice = "\n".join(notices + ([notice] if notice else []))
         if event != "pre" and event != "prompt":
             blocked = False  # nothing else blocks under Claude Code either
         return _say(harness, event, blocked, reason, notice)
     except BaseException as exc:  # noqa: BLE001 - a call that cannot be checked is refused
         try:
-            sys.stderr.write("Elvar: the adapter failed (%s); %s\n"
+            sys.stderr.write(UNREADABLE + "\n" if isinstance(exc, Unreadable) else
+                             "Elvar: the adapter failed (%s); %s\n"
                              % (type(exc).__name__, "this call is refused" if event == "pre"
                                 else "the session goes on"))
         except BaseException:  # noqa: BLE001

@@ -190,18 +190,17 @@ WHY_NOT_APPROVERS = re.compile(r"approvers:([2-9])")
 HOLD_WAITING = ("held: approve it here, or an admin approves it in Elvar under Waiting on you; "
                 "if it is refused here, retry the same call once it is approved there.")
 # The door's words for a hold it put to an admin end their lead in one of these, and the Rules'
-# own reason follows (tools/agent_bridge/agent_holds.py, words and PENDING_LEADS); the hook says
-# its own lead and keeps only the rule. The first is also how a door before `approvable` ended it.
+# own reason follows; the hook says its
+# own lead and keeps only the rule. The first is also how a door before `approvable` ended it.
 DOOR_HOLD_LEADS = ("approved there. ", "keyboard's alone. ")
 HOLD_ID = re.compile(r"[0-9A-Za-z-]{1,64}")
-HOLD_REF_LEN = 8  # the door's own short reference (agent_holds.SHORT_ID)
+HOLD_REF_LEN = 8  # the door's own short reference
 REASON_MAX = 500
 MAX_BODY = 4 * 1024 * 1024
 # A door-supplied field pattern is searched over this much of the field. That bounds the input,
 # not backtracking: the door refuses the catastrophic shapes (nested or alternated unbounded
-# repeats, backreferences) before it hands a policy out (tools/agent_bridge/agent_door.py,
-# pattern_problem), and a pattern that still runs long meets Claude Code's hook timeout. There the
-# call is blocked when the snippet's `onFailure: "block"` is honoured (Claude Code v2.1.295 or
+# repeats, backreferences) before it hands a policy out, and
+# a pattern that still runs long meets Claude Code's hook timeout. There the call is blocked when the snippet's `onFailure: "block"` is honoured (Claude Code v2.1.295 or
 # later) and let through on older versions (https://code.claude.com/docs/en/hooks, read
 # 2026-10-10).
 FIELD_MAX = 4096
@@ -214,14 +213,12 @@ SESSION_KEY = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 # A CALL ELVAR REFUSED NEVER RAN, so its post must not close its hold. Kimi Code fires
 # PostToolUseFailure for a call its PreToolUse hook refused (seen live under Kimi Code 2.7.3,
 # 26 Nov 2026), and the door closes the pending hold of any call whose post carries its input's
-# hash (agent_door.act, public.agent_hold_keyboard): the admin's hold left Waiting on you before
-# anyone could approve it. So `pre` keeps one marker per (session, tool use id) it refused,
+# hash: the admin's hold left Waiting on you before anyone could approve it. So `pre` keeps one marker per (session, tool use id) it refused,
 # under REFUSED_DIR, and that call's post or post-failure is still recorded, without the hash,
 # so it closes nothing. Whether Claude Code fires PostToolUseFailure for a hook-denied call is
 # not recorded here; this holds either way. A marker no post spent (a harness that sends none)
 # is pruned past REFUSED_TTL_S. A call that ran, a keyboard-released one that then failed
-# included, still sends the hash and closes its hold (the review's M1, in agent_hold_keyboard):
-# it ran, and a later approval must not arm the next identical call. A repository's settings
+# included, still sends the hash and closes its hold: it ran, and a later approval must not arm the next identical call. A repository's settings
 # `env` can point the state directory elsewhere (ELVAR_AGENT_HOOK_STATE): a marker planted there
 # only leaves a hold as it was (pending for an admin, or an admin's approval of that exact input
 # not yet spent); it never approves one.
@@ -269,6 +266,12 @@ _NOTICE: list = []
 # sets this to its own name in-process, never from the event or the environment, so neither a
 # repository nor the event's sender can say which harness it is. One-element list, as _PROBLEM is.
 VENDOR = ["claude-code"]
+# What a `post` says became of a call that did not fail. A harness whose hook cannot tell a failure from a
+# success says "ran" instead (elvar_harness.py).
+RAN = ["success"]
+# Calls still to be asked about after this one, where one tool call is put as several (elvar_harness.py, a
+# patch). A watching business's cutoff ends the process: they are counted as unrecorded first.
+CUT_DROPS = [0]
 # Each decision this event's _deny printed, so _dispatch knows `pre` refused the call outright
 # (REFUSED_DIR). An `ask` is not one: under Claude Code the keyboard may still let it run.
 _SAID: list = []
@@ -824,6 +827,7 @@ def _cutoff(state: str, row: dict) -> threading.Timer:
     (`onFailure: "block"`). Past WATCH_CUTOFF_S the call runs and its row is kept."""
     def cut():
         _unreached(state, row, "the hook ran out of time")
+        _add_dropped(state, CUT_DROPS[0])
         sys.stderr.flush()
         os._exit(0)
 
@@ -1105,8 +1109,7 @@ def _call(cfg: dict, verb: str, args: dict, deadline: float):
         except ValueError:
             obj = None
         if isinstance(obj, dict) and obj.get("checkpoint"):
-            # The door's stop body carries the sentence in `error` and a code in `reason`
-            # (mcp_http.py BearerScopeDoor._admit).
+            # The door's stop body carries the sentence in `error` and a code in `reason`.
             code = _reason(obj, "")
             sentence = _reason(obj, "the stop is set", key="error")
             words = sentence + (" (%s)" % code if code else "")
@@ -1114,8 +1117,7 @@ def _call(cfg: dict, verb: str, args: dict, deadline: float):
             # `org_stop_unread` (the stop could not be read) refuses this call and no other: the
             # fail table keeps "the stop" apart from "the door cannot answer".
             return ("stop" if obj.get("reason") == "org_stopped" else "door_refused"), words
-        # The door's scope refusal carries `error` and no `reason` (mcp_http.py
-        # BearerScopeDoor._admit).
+        # The door's scope refusal carries `error` and no `reason`.
         why = _reason(obj, _reason(obj, "no reason given", key="error"))
         return "scope", "the server refused this token's scope: " + why
     if status != 200:
@@ -1461,8 +1463,8 @@ def _held(value: dict, row: dict) -> int:
         # so it is Claude Code's own `ask`, with the door's words. A background run refuses an
         # unanswered ask.
         return _deny(_reason(value, "held: the business's rules hold this call"), decision="ask")
-    # The door reads a target that reached its cap as cut, whatever the hook's flag says
-    # (agent_door.hold_settle), and no admin approves a cut one.
+    # The door reads a target that reached its cap as cut, whatever the hook's flag says,
+    # and no admin approves a cut one.
     cut = row["truncated"] or len(row["target"]) >= TARGET_MAX
     if hold.get("approvable") is True and not cut:
         # An admin can approve it in Elvar: it is theirs alone. Refused, so the person at the
@@ -1634,7 +1636,7 @@ def _post_event(failed: bool) -> int:
     row = {"session_key": key, "phase": "post", "tool": tool, "target": _target(tool, tool_input),
            "act_class": _classify(policy, tool, tool_input)[0] if policy else None,
            "tool_use_id": payload.get("tool_use_id"), "ts": _now(),
-           "outcome": "failure" if failed else "success"}
+           "outcome": "failure" if failed else RAN[0]}
     if _refused_here(state, key, payload.get("tool_use_id")):
         # `pre` refused it, so it never ran: no hash, and its hold stays for an admin (REFUSED_DIR)
         row["reason"] = REFUSED_REASON

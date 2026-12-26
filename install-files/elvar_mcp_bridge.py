@@ -6,7 +6,7 @@
 `elvar wire` (elvar_wire.py, beside this file) names this file as the `elvar` MCP server in each
 MCP client it finds: Cursor, Codex CLI, Gemini CLI, Claude Desktop. The client starts it and
 speaks MCP's stdio transport to it (one JSON-RPC message per line); it sends each message to the
-door's Streamable HTTP endpoint (tools/agent_bridge/mcp_http.py, stateless, JSON answers) and
+door's Streamable HTTP endpoint (stateless, JSON answers) and
 writes the door's answer back as one line.
 
 WHY A BRIDGE AND NOT THE URL. Every one of those clients can reach an HTTP MCP server, but each

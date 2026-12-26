@@ -10,8 +10,8 @@
 # each of Claude Code's tool calls) and elvar_mcp_bridge.py (the door as a stdio MCP server, so no
 # client config holds the token).
 #
-#   connect    the device code a person approves in the console (tools/agent_bridge/
-#              connect_device.py, the same door calls as connect.sh), the token saved where only
+#   connect    the device code a person approves in the console (the same door
+#              calls as connect.sh), the token saved where only
 #              this user can read it, never printed; then `wire`. A machine that already holds a
 #              token is refused unless -Replace. The web proxy its requests went through, if any,
 #              is kept for the hook. Before anything is replaced or wired, one call is sent the way

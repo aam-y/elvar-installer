@@ -5,8 +5,8 @@
 #                                    [--no-browser]
 #
 # macOS and Linux, one POSIX sh, beside install.sh. The device-code grant (RFC 8628 shaped) whose
-# server half is tools/agent_bridge/connect_device.py, served by the door at connect/start and
-# connect/poll. What it does:
+# server half the door serves at connect/start and connect/poll.
+# What it does:
 #   1. asks the door for a code (connect/start), naming this machine (its short hostname, or
 #      --name) and, with --org, the one place it may be approved into;
 #   2. prints the code and the console page that approves it, opens that page in the browser when
@@ -118,7 +118,7 @@ def shown_path(path):
 
 
 def slug(text):
-    # connect_device.requested_name: the name the plane keeps for this machine
+    # The name the plane keeps for this machine
     return re.sub(r"[^a-z0-9._-]+", "-", str(text or "").lower()).lstrip("._-")[:63]
 
 

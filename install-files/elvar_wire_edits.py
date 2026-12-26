@@ -5,6 +5,7 @@ file's bytes and gives back the new ones, or refuses: nothing here writes. Stdli
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -49,6 +50,11 @@ KIMI_EVENTS = (("SessionStart", "session-start"), ("UserPromptSubmit", "prompt")
                ("PreToolUse", "pre"), ("PostToolUse", "post"),
                ("PostToolUseFailure", "post-failure"), ("SessionEnd", "session-end"))
 KIMI_TIMEOUT_S = 60
+# Codex's events, the core's name for each, and the seconds each may take. On `pre`, longer than the
+# adapter's own ceiling, with `onFailure`: Codex runs a call whose hook runs out of time or fails (measured
+# on 0.180.0). It ends a SessionEnd hook at 3 s whatever is asked, and has no event for a call that failed.
+CODEX_EVENTS = (("SessionStart", "session-start", 30), ("UserPromptSubmit", "prompt", 30),
+                ("PreToolUse", "pre", 60), ("PostToolUse", "post", 60), ("SessionEnd", "session-end", 3))
 
 
 def have_tomllib() -> bool:
@@ -143,6 +149,34 @@ def _q(s: str) -> str:
     return json.dumps(s, ensure_ascii=False)
 
 
+_OWN_TABLE = re.compile(r"[ \t]*\[[ \t]*mcp_servers[ \t]*\.[ \t]*[\"']?%s[\"']?[ \t]*[\].]" % SERVER)
+
+_OWN_MAIN = re.compile(r"[ \t]*\[[ \t]*mcp_servers[ \t]*\.[ \t]*[\"']?%s[\"']?[ \t]*\]" % SERVER)
+
+
+def _not_ours(block):
+    """What stands between Elvar's markers and is not Elvar's. Codex writes what a person trusts and chooses at the
+    end of its config, and the end marker, a comment, stays last: its tables land inside the block."""
+    parts = _TABLE.split(block.group())[1:]
+    kept = "".join(part for part in parts if not _OWN_TABLE.match(part))
+    return "\n" + kept.replace(TOML_END, "").rstrip("\n") + "\n" if kept else ""
+
+
+def _persons(text):
+    """(whether a person switched Elvar's MCP server off, the tables of theirs under it) in Elvar's block."""
+    off, tables = False, []
+    for block in _BLOCK.finditer(text):
+        for part in _TABLE.split(block.group())[1:]:
+            if not _OWN_TABLE.match(part):
+                continue
+            head = part.split("\n", 1)[0]
+            if _OWN_MAIN.match(head):
+                off = off or bool(re.search(r"(?m)^[ \t]*enabled[ \t]*=[ \t]*false\b", part))
+            elif not re.search(r"\.[ \t]*env[ \t]*\]", head):  # env is written in the entry itself
+                tables.append("\n" + part.replace(TOML_END, "").rstrip("\n"))
+    return off, tables
+
+
 def _toml_edit(raw, entry, mode, path):
     try:
         text = raw.decode("utf-8") if raw else ""
@@ -152,7 +186,7 @@ def _toml_edit(raw, entry, mode, path):
     had = TOML_BEGIN in text
     # the block and the one newline that parted it from the text before it: wiring again
     # rebuilds the same bytes, so a second run writes nothing
-    rest = _BLOCK.sub("", text) if had else text
+    rest = _BLOCK.sub(_not_ours, text) if had else text
     if had and rest.strip() == "":
         rest = ""
     if _TOML_CONFLICT.search(rest):
@@ -167,7 +201,8 @@ def _toml_edit(raw, entry, mode, path):
         if entry.get("env"):
             lines.append("env = { %s }" % ", ".join(
                 "%s = %s" % (k, _q(v)) for k, v in sorted(entry["env"].items())))
-        lines.append(TOML_END)
+        off, tables = _persons(text)
+        lines += (["enabled = false"] if off else []) + tables + [TOML_END]
         block = "\n".join(lines) + "\n"
         sep = "" if not rest else ("\n" if rest.endswith("\n") else "\n\n")
         new = rest + sep + block
@@ -319,17 +354,17 @@ def _refuse_old_claude(again):
                       "it to %d.%d.%d or later, then %s" % ((m.group(0).strip(),) + CLAUDE_MIN + (again,)))
 
 
-def _claude_groups(groups, path):
+def _claude_groups(groups, path, ours=_claude_ours):
     """One event's groups without Elvar's hooks; a group left with none goes with them."""
     if not isinstance(groups, list):
         raise Refused("%s has a hook event that is not a list; left as it is" % path)
     kept = []
     for group in groups:
         inner = group.get("hooks") if isinstance(group, dict) else None
-        if not isinstance(inner, list) or not any(_claude_ours(x) for x in inner):
+        if not isinstance(inner, list) or not any(ours(x) for x in inner):
             kept.append(group)
             continue
-        others = [x for x in inner if not _claude_ours(x)]
+        others = [x for x in inner if not ours(x)]
         if others:
             kept.append(dict(group, hooks=others))
     return kept
@@ -422,9 +457,146 @@ def _claude_edit(raw, h, mode, path):
     return (json.dumps(new, indent=2, ensure_ascii=False) + "\n").encode("utf-8"), had
 
 
+def _codex_ours(hook) -> bool:
+    command = str(hook.get("command", "")) if isinstance(hook, dict) else ""
+    return ADAPTER in command or bool(PROGRAM.search(command))
+
+
+def codex_entry(h, event, timeout):
+    """One hook of Codex's: what `elvar wire` writes, and what an administrator's requirements.toml holds."""
+    if h["program"]:
+        command = _guarded(h["program"], "codex", event)
+    else:
+        command = "unset PYTHONEXECUTABLE __PYVENV_LAUNCHER__; %s -I %s codex %s%s" % (  # macOS: both get past -I
+            shlex.quote(h["python"]), shlex.quote(h["adapter"]), event, " || exit 2" if event == "pre" else "")
+    entry = {"type": "command", "command": command, "timeout": timeout}
+    if event == "pre":
+        entry["onFailure"] = "block"
+    return entry
+
+
+def _codex_edit(raw, h, mode, path):
+    """Codex's hooks.json with Elvar's hook on each event, or without it. The file is the person's, beside
+    config.toml, which Codex writes itself: there an entry of Elvar's would share a file with the trust in it."""
+    try:
+        cur = json.loads(raw.decode("utf-8")) if raw and raw.strip() else {}
+    except (ValueError, UnicodeDecodeError) as e:
+        raise Refused("%s is not plain JSON (%s); left as it is" % (path, e))
+    if not isinstance(cur, dict) or not isinstance(cur.get("hooks", {}), dict):
+        raise Refused("%s is not hooks Elvar can read; left as it is" % path)
+    was = cur.get("hooks", {})
+    hooks = {event: _claude_groups(groups, path, _codex_ours) for event, groups in was.items()}
+    had = hooks != was
+    if mode == "wire":
+        for codex_event, event, timeout in CODEX_EVENTS:
+            mine = {"hooks": [codex_entry(h, event, timeout)]}
+            # Where it stands already, it stays: Codex keeps a person's trust in a hook by its place.
+            if mine in was.get(codex_event, []) and len(was[codex_event]) == len(hooks[codex_event]) + 1:
+                hooks[codex_event] = was[codex_event]
+            else:
+                hooks.setdefault(codex_event, []).append(mine)
+    else:
+        hooks = {event: groups for event, groups in hooks.items() if groups or not was[event]}
+    new = dict(cur, hooks=hooks)
+    if not hooks and had:
+        del new["hooks"]
+    if new == cur:
+        return None, had
+    return (json.dumps(new, indent=2, ensure_ascii=False) + "\n").encode("utf-8"), had
+
+
+def _codex_pre(raw):
+    """(group, place in it, entry) of the hook of Elvar's that Codex runs before every call, or None."""
+    try:
+        for g, group in enumerate(json.loads(raw.decode("utf-8"))["hooks"]["PreToolUse"]):
+            for n, hook in enumerate(group["hooks"]):
+                if group.get("matcher") in (None, "", "*") and _codex_ours(hook) and " codex pre" in hook["command"]:
+                    return g, n, dict(hook, matcher=group.get("matcher"))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def _codex_hash(entry):
+    """What Codex keeps of a hook a person trusts (its `trusted_hash`; made so in 0.180.0). Where another version
+    makes it otherwise, a trusted hook reads as one not trusted yet, never the other way round."""
+    entry = dict({"async": False}, **entry)
+    matcher = entry.pop("matcher")
+    what = dict({"event_name": "pre_tool_use", "hooks": [entry]}, **({"matcher": matcher} if matcher else {}))
+    text = json.dumps(what, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+# `hooks = false` as a line, a dotted key or inside an inline table, for a Python that cannot read TOML.
+_HOOKS_OFF = re.compile(r"(?<![\w-])[\"']?(?:codex_)?hooks[\"']?[ \t]*=[ \t]*false\b")
+
+
+def _codex_state(config, key):
+    """(what config.toml's `[hooks.state."<key>"]` holds, whether `[features]` switches hooks off)."""
+    try:
+        import tomllib
+        cur = tomllib.loads(config)
+        features = cur.get("features", {})
+        return cur.get("hooks", {}).get("state", {}).get(key) or {}, \
+            False in (features.get("hooks"), features.get("codex_hooks"))
+    except ImportError:  # before Python 3.11: the one form Codex writes, and any switch at all counts
+        table = re.search(r"(?ms)^\[hooks\.state\.%s\]\n(.*?)(?=^\[|\Z)" % re.escape(_q(key)), config)
+        body = table.group(1) if table else ""
+        said = re.search(r'(?m)^trusted_hash = "([^"]*)"', body)
+        return {"trusted_hash": said and said.group(1),
+                "enabled": not re.search(r"(?m)^[ \t]*enabled[ \t]*=[ \t]*false\b", body)}, \
+            bool(_HOOKS_OFF.search(config))
+    except (ValueError, AttributeError):
+        return {}, False
+
+
+def _codex_company(requirements):
+    """(only the company's hooks run, Elvar's is one of them, hooks are switched off) by a requirements.toml."""
+    try:
+        import tomllib
+        cur = tomllib.loads(requirements)
+        groups = cur.get("hooks", {}).get("PreToolUse", [])
+        ours = any(" codex pre" in h.get("command", "") and ADAPTER in h.get("command", "")
+                   for group in groups for h in group.get("hooks", []))
+        features = cur.get("features", {})
+        return (cur.get("allow_managed_hooks_only") is True, ours,
+                False in (features.get("hooks"), features.get("codex_hooks")))
+    except ImportError:
+        return (bool(re.search(r"(?m)^[ \t]*allow_managed_hooks_only[ \t]*=[ \t]*true\b", requirements)),
+                bool(re.search(r"(?m)^[ \t]*command[ \t]*=.*%s codex pre" % re.escape(ADAPTER), requirements)),
+                bool(_HOOKS_OFF.search(requirements)))
+    except (ValueError, AttributeError, TypeError):
+        return True, False, False  # a company file that cannot be read is never taken to let Elvar's hook run
+
+
+def codex_waits(raw, path, config, requirements=""):
+    """Why Codex does not run the hook in this hooks.json, or None when it does. Codex passes over a hook no person
+    has trusted, and one changed since, and runs the call, saying nothing of it in a run with no screen."""
+    at = _codex_pre(raw or b"")
+    if at is None:
+        return "Elvar's hook is not in %s" % path
+    group, place, entry = at
+    only, ours, off = _codex_company(requirements)
+    if off:
+        return "Codex's hooks are switched off by your company's requirements.toml"
+    if only:
+        return None if ours else ("your company's requirements.toml lets only its own hooks run in Codex, and "
+                                  "Elvar's is not one of them")
+    states = [_codex_state(config, "%s:pre_tool_use:%d:%d" % (p, group, place))
+              for p in dict.fromkeys((path, os.path.realpath(path)))]
+    if any(off for _, off in states):
+        return "Codex's hooks are switched off in its config.toml"
+    kept = [state for state, _ in states if state]
+    if any(state.get("enabled") is False for state in kept):
+        return "Elvar's hook is switched off in Codex; open Codex, type /hooks and switch it on"
+    if _codex_hash(entry) not in [state.get("trusted_hash") for state in kept]:
+        return "Codex asks Elvar about no call until you trust its hooks: open Codex, type /hooks and trust Elvar's"
+    return None
+
+
 EDITS = {"json": _json_edit, "toml": _toml_edit, "kimi": _kimi_edit, "mimo": _mimo_edit,
-         "claude": _claude_edit}
-GOVERNS = ("kimi", "mimo", "claude")
+         "claude": _claude_edit, "codex": _codex_edit}
+GOVERNS = ("kimi", "mimo", "claude", "codex")
 
 
 _KIMI_PRE = re.compile(r"(?m)^[ \t]*event[ \t]*=[ \t]*[\"']PreToolUse[\"']")
@@ -459,7 +631,7 @@ _TOML_TOKEN = re.compile(r'ELVAR_DOOR_TOKEN_FILE = ("(?:[^"\\\n]|\\.)*")')
 
 def token_file(fmt, raw):
     """The token file that the script's entry in this config names, "" when it names none and so means the usual one. None
-    when this kind of entry never says (Kimi Code's, MiMo Code's), or the config cannot be read and so is not written."""
+    when this kind of entry never says (Kimi Code's, MiMo Code's, Codex's hooks), or the config cannot be read and so is not written."""
     try:
         if fmt == "toml":
             block = _BLOCK.search(raw.decode("utf-8"))
@@ -485,4 +657,6 @@ def asks_first(fmt, raw) -> bool:
         return any(_HOOKS_TABLE.match(table) and _kimi_names(table) and _KIMI_PRE.search(table)
                    and not _KIMI_MATCHER.search(table)
                    for table in _TABLE.split(raw.decode("utf-8", "replace")))
+    if fmt == "codex":
+        return _codex_pre(raw) is not None
     return True  # MiMo Code has one plugin, for every event

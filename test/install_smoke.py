@@ -4,8 +4,7 @@
     python3 mantle/hook/ci_install_smoke.py [folder]
 
 The folder holds the installer as customers are served it: `install`, `install.ps1` and
-`install-files/`. Without one it is apps/console/public/, which build_installer.py writes and
-kernel/verify/test_agent_install_hosted.py holds to its sources. It runs on macOS, Windows and
+`install-files/`. Without one it is apps/console/public/, which build_installer.py writes. It runs on macOS, Windows and
 Linux; macOS and Linux take the same `install`. It serves the folder and a fake door on loopback, so
 nothing signs in, holds a secret or writes to a live console. The installer is run by its one-line
 form (`curl ... | sh`; `irm` under Windows PowerShell 5.1), then:
