@@ -1,0 +1,210 @@
+#!/bin/sh
+# elvar: connect this machine to Elvar and wire its agent tools. macOS and Linux, POSIX sh.
+#
+#     elvar connect [--org <slug>] [--name <name>] [--replace] [--no-browser]
+#     elvar wire [--dry-run] | elvar status | elvar update [--check] | elvar uninstall [--dry-run] [--remove-backups]
+#
+# The hosted installer (get.sh, served as https://get.elvarsystems.co.uk) puts this file in
+# ~/.elvar/bin and its parts in ~/.elvar/lib/elvar, each checked against a pinned SHA-256:
+# connect.sh (the device-code sign-in), install.sh (the Claude Code hook), elvar_agent_hook.py,
+# claude-code/hooks.snippet.json, elvar_wire.py (finds and wires the other tools) and
+# elvar_mcp_bridge.py (the door as a stdio MCP server, so no client config holds the token).
+#
+#   connect    the device code a person approves in the console, then the hook, then `wire`.
+#              A machine that already holds a token is refused unless --replace (connect.sh).
+#   setup      what the installer runs: `connect` on a machine with no token yet; on one that has
+#              one, the hook brought up to date and `wire`. Both first make one call the way the
+#              hook does; if Elvar does not hear it, nothing is changed or wired (exit 4). --dry-run says what it would do;
+#              --no-connect only wires (the MCP entries wait for the token). --refresh is what an
+#              update runs: only the tools these files are wired into already, no other put in or
+#              changed, the desktop app's among them. Every later version must keep it.
+#   wire       every agent tool found is wired, or reported (elvar_wire.py says how, per tool).
+#   status     the same summary, and the version; nothing is written.
+#   update     the newest version Elvar signed, in place of this one, or nothing changed
+#              (elvar_update.py). --check only says whether there is one.
+#   uninstall  the hook and every Elvar MCP entry out (configs restored from their backups when
+#              untouched since), then this CLI. The token file is kept; delete it by hand, and
+#              retire the machine on the console's Machines page. The config backups are kept
+#              and listed, unless --remove-backups.
+#
+# No question is asked and nothing is typed to confirm. Plain ASCII output.
+set -eu
+
+VERSION=1.0.0
+URL_DEFAULT="https://api.elvarsystems.co.uk/mcp"
+
+main() {
+  [ -n "${HOME:-}" ] || { echo "elvar: HOME is unset" >&2; exit 1; }
+  LIB="${ELVAR_LIB:-$HOME/.elvar/lib/elvar}"
+  TOKEN_FILE="${ELVAR_DOOR_TOKEN_FILE:-$HOME/.elvar/agent-token}"
+  cmd="${1:-help}"
+  [ $# -gt 0 ] && shift
+  case "$cmd" in
+    connect) need_python; do_connect "$@" ;;
+    setup) need_python; do_setup "$@" ;;
+    wire) need_python; python3 -I "$LIB/elvar_wire.py" wire "$@" ;;
+    status) need_python; python3 -I "$LIB/elvar_wire.py" status
+            python3 -I "$LIB/elvar_update.py" status ;;
+    update) need_python; python3 -I "$LIB/elvar_update.py" update "$@" ;;
+    uninstall) need_python; do_uninstall "$@" ;;
+    version|--version) echo "elvar $VERSION ($LIB)" ;;
+    help|-h|--help) sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *) echo "elvar: unknown command: $cmd" >&2; sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//' >&2
+       exit 64 ;;
+  esac
+}
+
+need_python() {
+  command -v python3 >/dev/null 2>&1 || {
+    echo "elvar: no python3 on PATH; Elvar needs Python 3.9 or later" >&2; exit 1; }
+  [ -f "$LIB/elvar_wire.py" ] || {
+    echo "elvar: $LIB is missing; run the installer again" >&2; exit 1; }
+}
+
+# What ~/.elvar/hook.conf says of $1, else $2.
+known() {
+  python3 -I - "$HOME/.elvar/hook.conf" "$1" "$2" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        said = json.load(f).get(sys.argv[2])
+except (OSError, ValueError, AttributeError):
+    said = None
+print(said if isinstance(said, str) and said.strip() else sys.argv[3])
+PY
+}
+
+# install.sh keeps the web proxy it finds in the environment for the hook. An update is run from any
+# window, so there it finds the one the hook has already, or none.
+proxy_as_it_is() {
+  proxy="$(known proxy "")"
+  for name in $(env | sed -n 's/^\([A-Za-z0-9_]*_[Pp][Rr][Oo][Xx][Yy]\)=.*/\1/p'); do unset "$name"; done
+  [ -z "$proxy" ] || export https_proxy="$proxy"
+}
+
+# So with the token: the one that the tools' own entries name, whatever this window names. When they
+# name different ones, it has been said and nothing is changed.
+token_as_it_is() {
+  if token="$(python3 -I "$LIB/elvar_wire.py" token)"; then rc=0; else rc=$?; fi
+  [ "$rc" -ne 3 ] || return 0  # no entry says
+  [ "$rc" -eq 0 ] || exit 1
+  unset ELVAR_DOOR_TOKEN_FILE
+  [ -z "$token" ] || export ELVAR_DOOR_TOKEN_FILE="$token"
+  TOKEN_FILE="${token:-$HOME/.elvar/agent-token}"
+}
+
+hook_install() {
+  echo "  The Claude Code hook"
+  if out="$(sh "$LIB/install.sh" --url "$1" --check 2>&1 </dev/null)"; then rc=0; else rc=$?; fi
+  printf '%s\n' "$out" | sed -e 's/^install\.sh: //' -e 's/^/    /'
+  return "$rc"
+}
+
+# The Claude Code hook again, when it is this script's. When it is not (the desktop app's, or none)
+# it stays so, and the same one call is made with the files the other tools run.
+hook_refresh() {
+  if python3 -I "$LIB/elvar_wire.py" uses --only claude-code; then
+    hook_install "$1"
+    return
+  fi
+  if out="$(python3 -I "$LIB/elvar_agent_hook.py" check 2>&1 </dev/null)"; then rc=0; else rc=4; fi
+  printf '%s\n' "$out" | sed -e 's/^/    /'
+  return "$rc"
+}
+
+do_connect() {
+  sh "$LIB/connect.sh" "$@" </dev/null
+  python3 -I "$LIB/elvar_wire.py" wire
+}
+
+do_setup() {
+  dry=0; url=""; replace=0; connect=1; refresh=""
+  for a in "$@"; do
+    case "$a" in
+      --dry-run) dry=1 ;;
+      --replace) replace=1 ;;
+      --no-connect) connect=0 ;;
+      --refresh) connect=0; refresh="--refresh" ;;
+    esac
+  done
+  [ -z "$refresh" ] || { proxy_as_it_is; token_as_it_is; }
+  # --url is read for the already-connected branch; connect.sh parses every argument itself.
+  prev=""
+  for a in "$@"; do
+    case "$prev" in --url) url="$a" ;; esac
+    case "$a" in --url=*) url="${a#--url=}" ;; esac
+    prev="$a"
+  done
+  if [ "$dry" -eq 1 ]; then
+    echo
+    if [ -e "$TOKEN_FILE" ] && [ "$replace" -eq 0 ]; then
+      echo "  Connect     already connected: the token at $TOKEN_FILE is kept (dry run)"
+    elif [ "$connect" -eq 0 ]; then
+      echo "  Connect     not now (--no-connect); later: elvar connect (dry run)"
+    else
+      echo "  Connect     would ask the server for a code for a person to approve (dry run)"
+    fi
+    python3 -I "$LIB/elvar_wire.py" wire --dry-run
+    return 0
+  fi
+  if [ -e "$TOKEN_FILE" ] && [ "$replace" -eq 0 ]; then
+    [ -n "$url" ] || url="$(known door_url "$URL_DEFAULT")"
+    echo
+    echo "  This machine is already connected; its token is kept."
+    echo
+    step=hook_install
+    [ -z "$refresh" ] || step=hook_refresh
+    "$step" "$url" || {
+      [ "$rc" -ne 4 ] || {
+        echo "  Elvar does not hear this machine, so nothing was changed. What to do is just above." >&2
+        exit 4; }
+      echo "  The hook was not brought up to date; fix what is said above and run: elvar setup" >&2
+      exit 1; }
+    python3 -I "$LIB/elvar_wire.py" wire $refresh
+    return 0
+  fi
+  if [ "$connect" -eq 0 ]; then
+    echo
+    echo "  Not connected yet. When you are ready: elvar connect"
+    python3 -I "$LIB/elvar_wire.py" wire $refresh
+    return 0
+  fi
+  do_connect "$@"
+}
+
+do_uninstall() {
+  dry=0; rb=""
+  for a in "$@"; do
+    case "$a" in
+      --dry-run) dry=1 ;;
+      --remove-backups) rb="--remove-backups" ;;
+      *) echo "elvar: uninstall takes only --dry-run and --remove-backups" >&2; exit 64 ;;
+    esac
+  done
+  if [ "$dry" -eq 1 ]; then
+    python3 -I "$LIB/elvar_wire.py" unwire --dry-run $rb
+    echo "  Would also remove: the Claude Code hook, ~/.elvar/bin/elvar and ~/.elvar/lib/elvar."
+    echo "  The token file would be kept."
+    echo
+    return 0
+  fi
+  if [ -f "$LIB/install.sh" ]; then
+    echo
+    echo "  The Claude Code hook"
+    sh "$LIB/install.sh" --uninstall </dev/null 2>&1 | sed -e 's/^install\.sh: //' -e 's/^/    /'
+  fi
+  python3 -I "$LIB/elvar_wire.py" unwire $rb
+  link="$HOME/.local/bin/elvar"
+  if [ -L "$link" ] && [ "$(readlink "$link")" = "$HOME/.elvar/bin/elvar" ]; then
+    rm -f "$link"
+  fi
+  # the installed CLI and its parts; a staged copy the installer runs this from is its to remove
+  rm -f "$HOME/.elvar/wired.json" "$HOME/.elvar/update.json" "$HOME/.elvar/update.lock" "$HOME/.elvar/bin/elvar"
+  rm -rf "$HOME/.elvar/lib/elvar" "$HOME/.elvar/lib/elvar.next" "$HOME/.elvar/lib/elvar.old"
+  echo
+  echo "  Elvar is off this machine's agent tools. Kept: the token at $TOKEN_FILE."
+  echo "  Retire this machine on the console's Machines page, then delete that file."
+  echo
+}
+
+main "$@"

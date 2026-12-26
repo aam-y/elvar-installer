@@ -1,0 +1,8 @@
+{
+  "lists": [
+    "https://get.elvarsystems.co.uk/desktop/updates.json",
+    "https://elvar-updates.storage.googleapis.com/desktop/updates.json"
+  ],
+  "root": null,
+  "epoch": 0
+}

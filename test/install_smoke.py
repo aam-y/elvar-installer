@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""ci_install_smoke: run the hosted installer on this OS against fakes, and prove what it left.
+
+    python3 mantle/hook/ci_install_smoke.py [folder]
+
+The folder holds the installer as customers are served it: `install`, `install.ps1` and
+`install-files/`. Without one it is apps/console/public/, which build_installer.py writes and
+kernel/verify/test_agent_install_hosted.py holds to its sources. It runs on macOS, Windows and
+Linux; macOS and Linux take the same `install`. It serves the folder and a fake door on loopback, so
+nothing signs in, holds a secret or writes to a live console. The installer is run by its one-line
+form (`curl ... | sh`; `irm` under Windows PowerShell 5.1), then:
+
+  - the installed files are the ones the installer pins, byte for byte, and the CLI starts;
+  - the token and the door are where the installer says, and the token is in none of its output;
+  - the installer made one call sent the hook's way, a read that records nothing;
+  - the Claude Code hook, run as settings.json names it, asks the door about one tool call and
+    obeys the answer. On Windows, a token file any repository could have brought is refused, and
+    uninstalling leaves no hook in settings.json;
+  - on Windows, `elvar wire` where no Python is found installs one for this user and wires with it;
+  - the MCP server wired into Cursor, run as mcp.json names it, carries one call to the door and
+    back.
+
+Nothing here skips: anything that cannot be proved fails. macOS and Linux install into a HOME of
+their own. Windows PowerShell takes HOME from the user's profile, so Windows installs into the
+real one and is refused outside GitHub Actions.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import uuid
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+PUBLIC = (Path(sys.argv[1]).resolve() if len(sys.argv) > 1
+          else Path(__file__).resolve().parents[2] / "apps" / "console" / "public")
+FILES = PUBLIC / "install-files"
+WINDOWS = os.name == "nt"
+ORG_ID = "aaaaaaaa-0000-4000-8000-000000000000"
+TOKEN = "elvar_mcp_" + "Ci0" * 14
+MARKER = "ci-smoke-marker"
+TIMEOUT_S = 240  # _why: one installer command; it takes seconds, or a minute or two when it installs Python
+
+
+class Handler(BaseHTTPRequestHandler):
+    """The origin (GET, the folder) and the door (POST, /mcp) in one."""
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, status: int, body: bytes, ctype: str):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.server.fetched.add(self.path)
+        f = PUBLIC / self.path.lstrip("/")
+        if ".." in self.path or not f.is_file():
+            return self._send(404, b"", "text/plain")
+        self._send(200, f.read_bytes(), "text/plain; charset=utf-8")
+
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        status, answer = self.server.answer(self.path, self.headers.get("Authorization"), req)
+        self._send(status, json.dumps(answer).encode(), "application/json")
+
+
+class Fake(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.url = "http://127.0.0.1:%d" % self.server_address[1]
+        self.polls = 0
+        self.fetched: set[str] = set()  # every path asked of the origin
+        self.calls: list[tuple[str, dict]] = []  # (verb, arguments) of each authorised call
+        self.checks = 0  # how often the hook's own `check` was heard
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    def answer(self, path, auth, req):
+        if path == "/mcp/connect/start":
+            return 200, {"device_code": "elvar_dc_" + "d" * 43, "user_code": "BCDF-GHJK",
+                         "verification_uri": "https://console.example.test/connect",
+                         "expires_in": 120, "interval": 1}
+        if path == "/mcp/connect/poll":
+            self.polls += 1
+            if self.polls == 1:  # as the real door does until a person has approved
+                return 400, {"error": "authorization_pending", "status": "authorization_pending"}
+            return 200, {"access_token": TOKEN, "token_type": "Bearer", "status": "approved",
+                         "org_slug": "ci-smoke", "org_id": ORG_ID}
+        if path != "/mcp" or auth != "Bearer " + TOKEN:
+            return 401, {"error": "invalid_token"}
+        if req["method"] == "tools/list":
+            self.checks += 1
+            return 200, {"jsonrpc": "2.0", "id": req["id"], "result": {"tools": [{"name": "agent_act"}]}}
+        verb, args = req["params"]["name"], req["params"]["arguments"]
+        self.calls.append((verb, args))
+        if verb == "agent_session_open":
+            expires = datetime.now(timezone.utc) + timedelta(hours=1)
+            value = {"session_id": str(uuid.uuid4()), "policy": {
+                "version": "ci", "expires_at": expires.isoformat(), "unmatched": "gated",
+                "classes": [{"id": "gated", "gated": True, "match": [{"tool": "Bash"}]}]}}
+        elif verb == "agent_act":
+            value = {"verdict": "deny", "decision": "deny", "reason": MARKER}
+        else:
+            value = {"echo": MARKER}
+        return 200, {"jsonrpc": "2.0", "id": req["id"], "result": {"structuredContent": value}}
+
+
+def check(ok, what: str, detail: str = ""):
+    if not ok:
+        raise SystemExit("FAIL: %s\n%s" % (what, detail))
+    print("ok: " + what, flush=True)
+
+
+def run(argv, env, what: str, stdin: str = "") -> str:
+    p = subprocess.run(argv, env=env, input=stdin, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=TIMEOUT_S)
+    out = p.stdout + p.stderr
+    check(p.returncode == 0, what + " (exit %d)" % p.returncode, out)
+    check(TOKEN not in out, what + ": the token is not in its output")
+    return p.stdout
+
+
+def pinned(script: str) -> list[tuple[str, str]]:
+    block = (PUBLIC / script).read_text(encoding="utf-8").split("elvar-manifest: begin", 1)[1]
+    pins = re.findall(r"(?m)^([0-9a-f]{64})  (\S+)$", block.split("elvar-manifest: end", 1)[0])
+    check(pins, "%s pins the files it fetches" % script)
+    return pins
+
+
+def check_parts(lib: Path, script: str):
+    for digest, rel in pinned(script):
+        f = lib / rel
+        check(f.is_file() and hashlib.sha256(f.read_bytes()).hexdigest() == digest,
+              "installed %s is the pinned file" % rel)
+
+
+def check_fetched(door: Fake, script: str):
+    """Both installers default to the live console: prove the files came from here."""
+    missing = [rel for _, rel in pinned(script) if "/install-files/" + rel not in door.fetched]
+    check(not missing, "every file %s pins was fetched from the fake origin" % script,
+          ", ".join(missing))
+
+
+def check_version(said: str):
+    """elvar_update.py, which `elvar update` runs too, starts here and reads what the installer put beside it."""
+    version = re.search(r"(?m)^VERSION=(\S+)$", (FILES / "elvar").read_text(encoding="utf-8")).group(1)
+    check("Version    " + version in said, "elvar status says the version", said)
+
+
+def check_connected(home: Path, door: Fake):
+    token = home / ".elvar" / "agent-token"
+    check(token.is_file() and token.read_text(encoding="utf-8").strip() == TOKEN,
+          "the token is saved", str(token))
+    business = home / ".elvar" / "agent-token.business"
+    check(business.is_file() and business.read_text(encoding="utf-8").strip() == ORG_ID,
+          "the business is kept beside it", str(business))
+    conf = home / ".elvar" / "hook.conf"
+    check(conf.is_file() and json.loads(conf.read_text(encoding="utf-8"))["door_url"]
+          == door.url + "/mcp", "hook.conf names the door")
+    check(door.checks == 1 and not door.calls,
+          "the install made one call sent the hook's way, and recorded no act")
+
+
+def check_bridge(home: Path, env: dict, door: Fake):
+    mcp = home / ".cursor" / "mcp.json"
+    check(mcp.is_file(), "Cursor's mcp.json is there")
+    server = json.loads(mcp.read_text(encoding="utf-8")).get("mcpServers", {}).get("elvar")
+    check(server, "Cursor is wired with the elvar server")
+    call = {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": "ci_smoke", "arguments": {}}}
+    out = run([server["command"], *server["args"]], env, "the installed MCP server answers",
+              json.dumps(call) + "\n")
+    answer = json.loads(out.splitlines()[0])
+    check(answer.get("id") == 7 and MARKER in out and ("ci_smoke", {}) in door.calls,
+          "one call went through the MCP server to the door and back", out)
+
+
+def posix(door: Fake, home: Path, env: dict):
+    env["HOME"] = str(home)
+    env["ELVAR_INSTALL_ORIGIN"] = door.url
+    out = run(["bash", "-c", 'set -o pipefail; curl -fsSL "$1/install" | sh -s -- '
+               '--url "$1/mcp" --name ci-smoke --no-browser', "bash", door.url],
+              env, "curl .../install | sh")
+    print(out)
+    check_fetched(door, "install")
+    elvar = home / ".elvar"
+    for d in (elvar, elvar / "bin", elvar / "lib", elvar / "lib" / "elvar"):
+        check(d.is_dir() and stat.S_IMODE(d.stat().st_mode) == 0o700, "%s is 0700" % d.name)
+    check_parts(elvar / "lib" / "elvar", "install")
+    cli = elvar / "bin" / "elvar"
+    check(cli.is_file() and stat.S_IMODE(cli.stat().st_mode) == 0o700, "the CLI is 0700")
+    run([str(cli), "version"], env, "the installed CLI starts")
+    check_version(run([str(cli), "status"], env, "elvar status"))
+    check_connected(home, door)
+    check(stat.S_IMODE((elvar / "agent-token").stat().st_mode) == 0o600, "the token is 0600")
+    hook = elvar / "bin" / "elvar_agent_hook.py"
+    check(hook.is_file() and hook.read_bytes() == (FILES / hook.name).read_bytes(),
+          "the hook is installed")
+    check_hook(home, env, door)
+
+
+def check_hook(home: Path, env: dict, door: Fake):
+    settings = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+    snippet = json.loads((FILES / "claude-code" / "hooks.snippet.json").read_text(encoding="utf-8"))
+    check(set(snippet["hooks"]) <= set(settings.get("hooks", {})), "settings.json has every event")
+    entry = settings["hooks"]["PreToolUse"][0]["hooks"][0]
+    argv = [entry["command"], *entry["args"]] if "args" in entry else ["sh", "-c", entry["command"]]
+    event = json.dumps({"session_id": "ci-smoke", "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                        "tool_input": {"command": "echo smoke"}, "tool_use_id": "t1", "cwd": str(home)})
+    env = {**env, **settings["env"]}
+    out = run(argv, env, "the installed hook starts", event)
+    said = json.loads(out)["hookSpecificOutput"]
+    check(said["permissionDecision"] == "deny" and MARKER in said["permissionDecisionReason"]
+          and any(v == "agent_act" and a.get("tool") == "Bash" for v, a in door.calls),
+          "the hook asked the door about the call and obeyed its answer", out)
+    if WINDOWS:
+        # this user's own file, as a clone's are, with its folder's permissions, as a clone's have
+        planted = home / "planted-token"
+        planted.write_text(TOKEN, encoding="utf-8")
+        # the runner is an administrator, whose new files belong to the Administrators group
+        run(["icacls", str(planted), "/setowner", env["USERNAME"]], env, "the planted file is this user's")
+        asked = len(door.calls)
+        p = subprocess.run(argv, env={**env, "ELVAR_DOOR_TOKEN_FILE": str(planted)}, input=event,
+                           capture_output=True, text=True, encoding="utf-8", timeout=TIMEOUT_S)
+        planted.unlink()
+        check("takes its permissions from its folder" in p.stdout + p.stderr
+              and ('"deny"' in p.stdout or p.returncode == 2) and len(door.calls) == asked,
+              "a planted token file is refused, and so is the call", p.stdout + p.stderr)
+        # the good token itself, but by the network's name for this computer's own drive
+        token = home / ".elvar" / "agent-token"
+        shared = "\\\\127.0.0.1\\%s$%s" % (token.drive[0], str(token)[2:])
+        p = subprocess.run(argv, env={**env, "ELVAR_DOOR_TOKEN_FILE": shared}, input=event,
+                           capture_output=True, text=True, encoding="utf-8", timeout=TIMEOUT_S)
+        check("is not on a drive of this computer" in p.stdout + p.stderr
+              and ('"deny"' in p.stdout or p.returncode == 2) and len(door.calls) == asked,
+              "a token file on the network is refused, and so is the call", p.stdout + p.stderr)
+
+
+def check_windows_without_python(home: Path, env: dict, door: Fake):
+    """What a new PC is: this machine's Pythons are on its PATH, so `elvar wire` gets one without them."""
+    local = Path(env["LOCALAPPDATA"])
+    ours = local / "Programs" / "Python"
+    check(not list(ours.glob("Python3*")), "this user has no Python of their own yet", str(ours))
+    system = Path(env["SYSTEMROOT"]) / "System32"
+    bare = {k: v for k, v in env.items() if k.upper() != "PATH"}
+    bare["PATH"] = os.pathsep.join(map(str, (system, system / "WindowsPowerShell" / "v1.0", local / "Microsoft" / "WindowsApps")))
+    elvar = str(home / ".elvar" / "bin" / "elvar.cmd")
+    settings = home / ".claude" / "settings.json"
+    before = settings.read_text(encoding="utf-8")
+    print(run(["cmd", "/c", elvar, "wire"], bare, "elvar wire with no Python to be found"))
+    [python] = ours.glob("Python3*/python.exe")
+    after = settings.read_text(encoding="utf-8")
+    check(after != before and json.dumps(str(python))[1:-1].lower() in after.lower(),
+          "Python was installed for this user, and Claude Code's hook runs on it", after)
+    check_hook(home, bare, door)
+
+
+def check_windows_uninstall(home: Path, env: dict):
+    elvar = home / ".elvar"
+    run(["cmd", "/c", str(elvar / "bin" / "elvar.cmd"), "uninstall"], env, "elvar uninstall")
+    settings = home / ".claude" / "settings.json"
+    check(not settings.exists() or "elvar" not in settings.read_text(encoding="utf-8").lower(),
+          "no hook is left in settings.json")
+    check(not (elvar / "lib" / "elvar").exists(), "the hook itself is gone")
+
+
+def windows(door: Fake, home: Path, env: dict):
+    import winreg
+    shell = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"]
+    env["ELVAR_INSTALL_ORIGIN"] = door.url
+    # the step's shell is PowerShell 7: its module path makes 5.1 load 7's modules, and then
+    # Get-FileHash is not found. A person's 5.1 window has no such variable set.
+    for k in [k for k in env if k.upper() == "PSMODULEPATH"]:
+        del env[k]
+    out = run(shell + ["-Command", "& ([scriptblock]::Create((irm '%s/install.ps1'))) "
+                       "-Url '%s/mcp' -Name ci-smoke -NoBrowser" % (door.url, door.url)],
+              env, "irm .../install.ps1 under Windows PowerShell")
+    print(out)
+    check_fetched(door, "install.ps1")
+    elvar = home / ".elvar"
+    bin_ = elvar / "bin"
+    check_parts(elvar / "lib" / "elvar", "install.ps1")
+    check((bin_ / "elvar.ps1").is_file() and (bin_ / "elvar.cmd").is_file(), "the CLI is installed",
+          out)
+    run(["cmd", "/c", str(bin_ / "elvar.cmd"), "version"], env, "the installed CLI starts")
+    check_version(run(["cmd", "/c", str(bin_ / "elvar.cmd"), "status"], env, "elvar status"))
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+        path = winreg.QueryValueEx(key, "Path")[0]
+    check(str(bin_).lower() in [p.rstrip("\\").lower() for p in path.split(";")],
+          "the CLI's folder is on this user's PATH", path)
+    check_connected(home, door)
+    check_hook(home, env, door)
+
+
+def main() -> int:
+    if WINDOWS and os.environ.get("GITHUB_ACTIONS") != "true":
+        raise SystemExit("refused: on Windows this installs into the real profile; CI only")
+    door = Fake()
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("ELVAR_") and k not in ("CODEX_HOME", "XDG_CONFIG_HOME")}
+    with tempfile.TemporaryDirectory(prefix="elvar-smoke-") as tmp:
+        home = Path.home() if WINDOWS else Path(tmp) / "home"
+        (home / ".cursor").mkdir(parents=True, exist_ok=True)  # an agent tool for it to wire
+        (home / ".claude" / "projects").mkdir(parents=True, exist_ok=True)  # Claude Code was used here
+        (windows if WINDOWS else posix)(door, home, env)
+        check_bridge(home, env, door)
+        if WINDOWS:
+            check_windows_without_python(home, env, door)
+            check_windows_uninstall(home, env)
+    door.shutdown()
+    print("PASS on %s" % sys.platform)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

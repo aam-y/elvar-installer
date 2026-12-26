@@ -1,0 +1,239 @@
+#!/bin/sh
+# Elvar's installer for macOS and Linux. One line:
+#
+#     curl -fsSL https://get.elvarsystems.co.uk | sh
+#     curl -fsSL https://get.elvarsystems.co.uk | sh -s -- --org <slug>      name the business
+#     curl -fsSL https://get.elvarsystems.co.uk | sh -s -- --dry-run         say, write nothing
+#     curl -fsSL https://get.elvarsystems.co.uk | sh -s -- --uninstall       take it all out
+#
+# Until get.elvarsystems.co.uk is pointed at the console, the same file is served at
+# https://app.elvarsystems.co.uk/install. Its SHA-256 is published beside it (install.sha256)
+# and in mantle/hook/README.md (build_installer.py writes both, and its --check fails when
+# either is stale), for anyone who wants to check it before running it.
+#
+# What it does:
+#   1. fetches the `elvar` CLI and its parts from the same origin's /install-files/ (never from a
+#      branch), each checked against the SHA-256 pinned in this file; one mismatch and nothing is
+#      installed. The origin must be https (loopback http is allowed, for tests);
+#   2. puts them in ~/.elvar/lib/elvar and the CLI at ~/.elvar/bin/elvar (folders 0700, files
+#      0600, the CLI 0700). Run again, it replaces them in one step;
+#   3. runs `elvar setup`: on a machine with no door token, the device-code sign-in (the approval
+#      page opens in the browser; a person approves it in the console), then the Claude Code hook;
+#      then every agent tool found is wired or reported (elvar_wire.py: Kimi Code and MiMo Code
+#      are governed by an adapter of the same hook; Cursor, Codex CLI, Gemini CLI and Claude
+#      Desktop get the Elvar door as an MCP server; others are named, observed only). Every
+#      config is backed up before it is changed, and a second run changes nothing.
+#
+# Other flags: --name <name> (the machine's name), --replace (connect again: a second machine),
+# --no-browser, --no-connect (install and wire, connect later with `elvar connect`), --url <door>.
+# ELVAR_INSTALL_ORIGIN (or --origin) names another origin for the files.
+#
+# The whole script is one function, called on its last line, so a download cut short runs
+# nothing. POSIX sh and python3 (3.9 or later, which the hook needs anyway). Plain ASCII.
+set -eu
+
+ORIGIN_DEFAULT="https://app.elvarsystems.co.uk"
+
+# elvar-manifest: begin (written by mantle/hook/build_installer.py; never edit by hand)
+MANIFEST="
+bcc8e325ce7b54256cbb5f6c220ab794e1032dcf1b97abfb7920b8f69b226873  elvar
+fe2f17126ffd56d94ac16e18521f3b4503ce5648ad231da3eeb46fd4500d458a  connect.sh
+592c74cfbf25a6cc2513cf80e693dde2c5f50a835113c9f0bf1e5d4fca67bf2f  install.sh
+393a7bc8e2e9c79ab0b419a832b9c50cf1ab6f06641458cafea4b008873ff69e  elvar_agent_hook.py
+0d965cda6cb9c57993c38a2eff2cc8776d06898df7853b7f5afc2fc3d66b63af  claude-code/hooks.snippet.json
+fd60e63f12b7b639cba773647b753636d02ef188f6065887fb8f6fba6130577e  elvar_wire.py
+e398939110bb82379951da4687beb8998a97bd1e490acf8ca4928bfda764513c  elvar_wire_edits.py
+6df0909394340fc879920c26fd231fc3f8bcab9f3467b6fdcc772a694663cc53  elvar_mcp_bridge.py
+3b31ce477dc18e06d116e87e1a73e5bf2076c1e6ae4ee3baab851a54a517b4cd  elvar_harness.py
+5bab2629a87d412c5e2b67295ed852c9df8e9f744ff1c1aa4e59ec17efa44d21  elvar_mimo_plugin.js
+81cfa8e7fd2a2b7816273111dc2c839601dacca9c1455cf5c6e1602a35205a9d  elvar_update.py
+b0b75772923038625e822891a465f417703e2f8a2db571666e3883e5b9415a66  update_trust.json
+"
+# elvar-manifest: end
+
+say() { printf '%s\n' "$*"; }
+die() { printf '\n  %s\n\n' "$*" >&2; exit 1; }
+usage() {
+  # read from a pipe, this file has no path to print itself from
+  cat <<'EOF'
+curl -fsSL https://get.elvarsystems.co.uk | sh -s -- [options]
+  --org <slug>   the business this machine is approved into
+  --name <name>  this machine's name (default: its short hostname)
+  --dry-run      say what would happen; change nothing
+  --uninstall    take the hook, every Elvar MCP entry and the CLI out (the token is kept)
+  --remove-backups   with --uninstall: delete the config backups Elvar made too
+  --replace      connect again although this machine holds a token (a second machine)
+  --no-browser   print the approval page; do not open it
+  --no-connect   install and wire now; connect later with: elvar connect
+EOF
+}
+
+main() {
+  DRY=0; UNINSTALL=0; RB=""
+  ORIGIN="${ELVAR_INSTALL_ORIGIN:-$ORIGIN_DEFAULT}"
+  n=$#
+  while [ "$n" -gt 0 ]; do
+    a="$1"; shift; n=$((n - 1))
+    case "$a" in
+      --dry-run) DRY=1 ;;
+      --uninstall) UNINSTALL=1 ;;
+      --remove-backups) RB="--remove-backups" ;;
+      --origin) [ "$n" -gt 0 ] || die "--origin needs a value"
+                ORIGIN="$1"; shift; n=$((n - 1)) ;;
+      --origin=*) ORIGIN="${a#--origin=}" ;;
+      --org|--name|--url)
+                [ "$n" -gt 0 ] || die "$a needs a value"
+                set -- "$@" "$a" "$1"; shift; n=$((n - 1)) ;;
+      --org=*|--name=*|--url=*|--replace|--no-browser|--no-connect) set -- "$@" "$a" ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "Unknown option: $a (try --help)" ;;
+    esac
+  done
+  if [ "$UNINSTALL" -eq 1 ] && [ $# -gt 0 ]; then
+    die "--uninstall takes only --dry-run and --remove-backups"
+  fi
+  if [ -n "$RB" ] && [ "$UNINSTALL" -eq 0 ]; then
+    die "--remove-backups goes with --uninstall"
+  fi
+
+  [ -n "${HOME:-}" ] || die "HOME is unset."
+  command -v python3 >/dev/null 2>&1 || die "Elvar needs Python 3.9 or later, and there is no
+  python3 on PATH. On macOS, install the Command Line Tools; on Linux, your package manager's python3."
+  python3 -I -c 'import sys, ssl; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null ||
+    die "python3 here is older than 3.9 or has no ssl; Elvar needs 3.9 or later."
+
+  STAGE="$(mktemp -d "${TMPDIR:-/tmp}/elvar-install.XXXXXX")"
+  chmod 700 "$STAGE"
+  trap 'rm -rf "$STAGE"' EXIT
+  trap 'rm -rf "$STAGE"; exit 130' INT TERM
+
+  say
+  say "  Elvar"
+  ELVAR_MANIFEST="$MANIFEST" python3 -I - "$ORIGIN" "$STAGE" <<'PY' || exit 1
+import hashlib, os, re, sys, urllib.error, urllib.parse, urllib.request
+
+origin, stage = sys.argv[1], sys.argv[2]
+LOOPBACK = ("127.0.0.1", "::1", "localhost")
+SHAPE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$")
+MAX = 8 * 1024 * 1024
+
+
+def fail(text):
+    sys.stderr.write("\n  " + text.replace("\n", "\n  ") + "\n\n")
+    sys.exit(1)
+
+
+def allowed(url):
+    try:
+        p = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    if p.username or p.password or not p.hostname:
+        return False
+    return p.scheme == "https" or (p.scheme == "http" and p.hostname in LOOPBACK)
+
+
+if not allowed(origin):
+    fail("Refused, nothing installed: the files must come from an https address (got %s)."
+         % origin)
+origin = origin.rstrip("/")
+
+
+class HttpsOnly(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not allowed(newurl):
+            raise urllib.error.URLError("a redirect to a non-https address was refused")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+opener = urllib.request.build_opener(HttpsOnly)
+pins = []
+for line in os.environ.get("ELVAR_MANIFEST", "").splitlines():
+    if line.strip():
+        digest, rel = line.split()
+        if not re.match(r"^[0-9a-f]{64}$", digest) or not SHAPE.match(rel) or ".." in rel:
+            fail("This installer's own file list is malformed; nothing installed.")
+        pins.append((digest, rel))
+if not pins:
+    fail("This installer names no files; nothing installed.")
+
+for digest, rel in pins:
+    url = "%s/install-files/%s" % (origin, rel)
+    req = urllib.request.Request(url, headers={"User-Agent": "elvar-install/1"})
+    try:
+        with opener.open(req, timeout=30) as resp:
+            data = resp.read(MAX + 1)
+    except urllib.error.HTTPError as e:
+        fail("Nothing installed: %s answered HTTP %d." % (url, e.code))
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        fail("Nothing installed: %s could not be fetched (%s)." % (url, getattr(e, "reason", e)))
+    if len(data) > MAX or hashlib.sha256(data).hexdigest() != digest:
+        fail("Nothing installed: %s does not match the SHA-256 this installer pins.\n"
+             "The origin may be mid-deploy: wait a minute and run the installer again. If it\n"
+             "goes on, do not run it; tell Elvar." % rel)
+    path = os.path.join(stage, *rel.split("/"))
+    folder = os.path.dirname(path)
+    if not os.path.isdir(folder):
+        os.makedirs(folder, mode=0o700)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+print("  %-11s%d files from %s, each matched its pinned SHA-256" % ("Fetched", len(pins), origin))
+PY
+  # 5: Elvar withdrew this version. Nothing is written yet, and what is installed here stays
+  [ "$UNINSTALL" -eq 1 ] || python3 -I -B "$STAGE/elvar_update.py" install </dev/null || [ $? -ne 5 ] || exit 1
+
+  if [ "$DRY" -eq 1 ]; then
+    if [ "$UNINSTALL" -eq 1 ]; then
+      ELVAR_LIB="$STAGE" sh "$STAGE/elvar" uninstall --dry-run $RB </dev/null
+    else
+      say "  Would install ~/.elvar/bin/elvar and ~/.elvar/lib/elvar (dry run)"
+      ELVAR_LIB="$STAGE" sh "$STAGE/elvar" setup --dry-run "$@" </dev/null
+    fi
+    say "  Dry run: nothing on this machine was changed."
+    say
+    return 0
+  fi
+
+  if [ "$UNINSTALL" -eq 1 ]; then
+    ELVAR_LIB="$STAGE" sh "$STAGE/elvar" uninstall $RB </dev/null
+    return 0
+  fi
+
+  for d in "$HOME/.elvar" "$HOME/.elvar/bin" "$HOME/.elvar/lib"; do
+    if [ ! -d "$d" ]; then mkdir -p "$d"; chmod 700 "$d"; fi
+  done
+  NEW="$HOME/.elvar/lib/elvar.new.$$"
+  rm -rf "$NEW"
+  cp -R "$STAGE" "$NEW"
+  chmod 700 "$NEW"
+  rm -rf "$HOME/.elvar/lib/elvar"
+  mv "$NEW" "$HOME/.elvar/lib/elvar"
+  cp "$HOME/.elvar/lib/elvar/elvar" "$HOME/.elvar/bin/elvar.tmp.$$"
+  chmod 700 "$HOME/.elvar/bin/elvar.tmp.$$"
+  mv -f "$HOME/.elvar/bin/elvar.tmp.$$" "$HOME/.elvar/bin/elvar"
+  say "  Installed  ~/.elvar/bin/elvar"
+
+  ON_PATH=0
+  case ":${PATH:-}:" in
+    *":$HOME/.elvar/bin:"*) ON_PATH=1 ;;
+    *":$HOME/.local/bin:"*)
+      if [ -d "$HOME/.local/bin" ] && [ ! -e "$HOME/.local/bin/elvar" ] &&
+         [ ! -L "$HOME/.local/bin/elvar" ]; then
+        ln -s "$HOME/.elvar/bin/elvar" "$HOME/.local/bin/elvar"
+      fi
+      [ -L "$HOME/.local/bin/elvar" ] && ON_PATH=1 ;;
+  esac
+
+  sh "$HOME/.elvar/bin/elvar" setup "$@" </dev/null
+
+  if [ "$ON_PATH" -eq 1 ]; then
+    say "  Later: elvar status, elvar wire (after adding a tool), elvar uninstall."
+  else
+    say "  Later: ~/.elvar/bin/elvar status | wire | uninstall"
+    say "  (or add it to PATH: export PATH=\"\$HOME/.elvar/bin:\$PATH\")"
+  fi
+  say
+}
+
+main "$@"
