@@ -18,7 +18,11 @@ form (`curl ... | sh`; `irm` under Windows PowerShell 5.1), then:
     uninstalling leaves no hook in settings.json;
   - on Windows, `elvar wire` where no Python is found installs one for this user and wires with it;
   - the MCP server wired into Cursor, run as mcp.json names it, carries one call to the door and
-    back.
+    back;
+  - `elvar setup --refresh` changes no setting that is as it should be, and wires no other tool;
+  - `elvar update` refuses a version that the wrong key signed, then puts the next one in place of
+    this one, and the hook and the MCP server work from it. The keys are made here, for this run:
+    update_trust.json, as installed, is given this run's root key and this origin's address.
 
 Nothing here skips: anything that cannot be proved fails. macOS and Linux install into a HOME of
 their own. Windows PowerShell takes HOME from the user's profile, so Windows installs into the
@@ -26,15 +30,19 @@ real one and is refused outside GitHub Actions.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
+import importlib.util
 import json
 import os
 import re
+import secrets
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -65,6 +73,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.fetched.add(self.path)
+        if self.path in self.server.release:
+            return self._send(200, self.server.release[self.path], "application/octet-stream")
         f = PUBLIC / self.path.lstrip("/")
         if ".." in self.path or not f.is_file():
             return self._send(404, b"", "text/plain")
@@ -84,6 +94,7 @@ class Fake(ThreadingHTTPServer):
         self.url = "http://127.0.0.1:%d" % self.server_address[1]
         self.polls = 0
         self.fetched: set[str] = set()  # every path asked of the origin
+        self.release: dict[str, bytes] = {}  # what an update asks for, by path
         self.calls: list[tuple[str, dict]] = []  # (verb, arguments) of each authorised call
         self.checks = 0  # how often the hook's own `check` was heard
         threading.Thread(target=self.serve_forever, daemon=True).start()
@@ -124,13 +135,13 @@ def check(ok, what: str, detail: str = ""):
     print("ok: " + what, flush=True)
 
 
-def run(argv, env, what: str, stdin: str = "") -> str:
+def run(argv, env, what: str, stdin: str = "", code: int = 0) -> str:
     p = subprocess.run(argv, env=env, input=stdin, capture_output=True, text=True,
                        encoding="utf-8", errors="replace", timeout=TIMEOUT_S)
     out = p.stdout + p.stderr
-    check(p.returncode == 0, what + " (exit %d)" % p.returncode, out)
+    check(p.returncode == code, what + " (exit %d)" % p.returncode, out)
     check(TOKEN not in out, what + ": the token is not in its output")
-    return p.stdout
+    return out if code else p.stdout
 
 
 def pinned(script: str) -> list[tuple[str, str]]:
@@ -186,6 +197,116 @@ def check_bridge(home: Path, env: dict, door: Fake):
     answer = json.loads(out.splitlines()[0])
     check(answer.get("id") == 7 and MARKER in out and ("ci_smoke", {}) in door.calls,
           "one call went through the MCP server to the door and back", out)
+
+
+def cli(home: Path, *args: str) -> list[str]:
+    """The installed command line; an option is spelt as each system's own script has it."""
+    bin_ = home / ".elvar" / "bin"
+    if not WINDOWS:
+        return [str(bin_ / "elvar"), *args]
+    return ["cmd", "/c", str(bin_ / "elvar.cmd"), *("-" + a[2:].capitalize() if a.startswith("--") else a for a in args)]
+
+
+def wired(home: Path) -> dict[str, bytes]:
+    return {f: (home / f).read_bytes() for f in (".claude/settings.json", ".cursor/mcp.json")}
+
+
+def check_refresh(home: Path, env: dict, door: Fake):
+    """What an update runs at its end, by itself."""
+    before, heard = wired(home), door.checks
+    another = home / ".gemini"  # a tool that came after Elvar did
+    another.mkdir()
+    print(run(cli(home, "setup", "--refresh"), env, "elvar setup --refresh"))
+    check(wired(home) == before, "a refresh leaves settings that are as they should be")
+    check(not list(another.iterdir()), "a refresh wires no tool that Elvar was not in")
+    check(door.checks > heard, "a refresh asks whether Elvar hears this computer")
+    another.rmdir()
+
+
+class Key:
+    """A key of the updater's own curve, for this run alone. Its arithmetic is the updater's."""
+
+    def __init__(self, curve):
+        self.curve, self.secret = curve, secrets.randbelow(curve.N - 1) + 1
+        x, y = curve._times(self.secret, curve.G)
+        self.public = self._text(b"\x04" + x.to_bytes(32, "big") + y.to_bytes(32, "big"))
+
+    @staticmethod
+    def _text(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    def seal(self, said: dict) -> dict:
+        signed, n, once = json.dumps(said), self.curve.N, secrets.randbelow(self.curve.N - 1) + 1
+        r = self.curve._times(once, self.curve.G)[0] % n
+        digest = int.from_bytes(hashlib.sha256(signed.encode("utf-8")).digest(), "big")
+        s = pow(once, -1, n) * (digest + r * self.secret) % n
+        return {"signed": signed, "signatures": [self._text(r.to_bytes(32, "big") + s.to_bytes(32, "big"))]}
+
+
+def next_version() -> tuple[str, dict[str, bytes]]:
+    """The version after this one, and its files: these, with its number in both command lines and a mark in the hook."""
+    names = {rel for script in ("install", "install.ps1") for _, rel in pinned(script)} - {"update_trust.json"}
+    files = {name: (FILES / name).read_bytes() for name in sorted(names)}
+    now = re.search(rb"(?m)^VERSION=(\d+)\.(\d+)\.(\d+)$", files["elvar"])
+    old, new = b".".join(now.groups()), b"%d.%d.0" % (int(now[1]), int(now[2]) + 1)
+    for name, line in (("elvar", b"VERSION=%s"), ("elvar.ps1", b"$Version = '%s'")):
+        check(files[name].count(line % old) == 1, f"{name} says its version once")
+        files[name] = files[name].replace(line % old, line % new)
+    files["elvar_agent_hook.py"] += b"# the next version\n"
+    return new.decode("ascii"), files
+
+
+def check_update(home: Path, env: dict, door: Fake):
+    spec = importlib.util.spec_from_file_location("elvar_update", FILES / "elvar_update.py")
+    curve = importlib.util.module_from_spec(spec)
+    sys.dont_write_bytecode = True  # the folder is what customers are served
+    spec.loader.exec_module(curve)
+    root, everyday, stranger = Key(curve), Key(curve), Key(curve)
+    lib = home / ".elvar" / "lib" / "elvar"
+    address = door.url + "/updates/updates.json"
+    trust = json.dumps({"lists": [address], "root": root.public, "epoch": 1}).encode("ascii")
+    (lib / "update_trust.json").write_bytes(trust)
+    version, files = next_version()
+    ends = int(time.time()) + 24 * 60 * 60
+    keys = root.seal({"ctx": "elvar-keys/1", "epoch": 1, "expires": ends, "keys": [everyday.public], "needs": 1,
+                      "lists": [address], "minimum": {"hook": "0.0.1"}, "withdrawn_hook": []})
+    listed = {"ctx": "elvar-hook/1", "version": version, "expires": ends, "commit": "0" * 40, "files": {
+        name: {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()} for name, data in files.items()}}
+
+    def offer(signer: Key):
+        door.release = {f"/updates/hook/{version}/{name}": data for name, data in files.items()}
+        door.release["/updates/hook.json"] = json.dumps({"keys": keys, "list": signer.seal(listed)}).encode("ascii")
+
+    def here() -> dict[str, bytes]:
+        kept = [f for folder in ("lib", "bin") for f in (home / ".elvar" / folder).rglob("*")]
+        return {f.relative_to(home).as_posix(): f.read_bytes() for f in kept if f.is_file() and f.suffix != ".pyc"}
+
+    before, settings = here(), wired(home)
+    offer(stranger)
+    said = run(cli(home, "update"), env, "elvar update refuses a version that the wrong key signed", code=1)
+    check("not one that Elvar signed" in said and here() == before, "it says why, and changes nothing", said)
+    offer(everyday)
+    said = run(cli(home, "update", "--check"), env, "elvar update --check")
+    check(version + " is available" in said and here() == before, "it names the next version, and changes nothing", said)
+    said = run(cli(home, "update"), env, "elvar update")
+    print(said)
+    check("up to date: " + version in said, "it says which version is here now", said)
+    after = here()
+    wrong = [name for name, data in files.items() if after.get(".elvar/lib/elvar/" + name) != data]
+    check(not wrong, "every file is the next version's", ", ".join(wrong))
+    name = "elvar.ps1" if WINDOWS else "elvar"
+    check(after[".elvar/bin/" + name] == files[name], "so is the command line")
+    hook = ".elvar/bin/elvar_agent_hook.py"
+    check(hook not in before or after.get(hook) == files["elvar_agent_hook.py"], "so is the hook")
+    check(after[".elvar/lib/elvar/update_trust.json"] == trust, "whom this computer trusts is as it was")
+    check(not [f for f in after if f.startswith((".elvar/lib/elvar.next", ".elvar/lib/elvar.old"))],
+          "nothing of the exchange is left")
+    check(wired(home) == settings, "the agent tools' settings are as they were")
+    check(version in run(cli(home, "version"), env, "the next version's command line starts"), "it says its version")
+    check("newest version" in run(cli(home, "update"), env, "elvar update, again"), "there is nothing newer")
+    door.calls.clear()
+    check_hook(home, env, door)
+    check_bridge(home, env, door)
 
 
 def posix(door: Fake, home: Path, env: dict):
@@ -308,7 +429,7 @@ def windows(door: Fake, home: Path, env: dict):
 def main() -> int:
     if WINDOWS and os.environ.get("GITHUB_ACTIONS") != "true":
         raise SystemExit("refused: on Windows this installs into the real profile; CI only")
-    door = Fake()
+    door, served = Fake(), sorted(PUBLIC.rglob("*"))
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("ELVAR_") and k not in ("CODEX_HOME", "XDG_CONFIG_HOME")}
     with tempfile.TemporaryDirectory(prefix="elvar-smoke-") as tmp:
@@ -317,10 +438,13 @@ def main() -> int:
         (home / ".claude" / "projects").mkdir(parents=True, exist_ok=True)  # Claude Code was used here
         (windows if WINDOWS else posix)(door, home, env)
         check_bridge(home, env, door)
+        check_refresh(home, env, door)
+        check_update(home, env, door)
         if WINDOWS:
             check_windows_without_python(home, env, door)
             check_windows_uninstall(home, env)
     door.shutdown()
+    check(sorted(PUBLIC.rglob("*")) == served, "the folder that is served has no other file in it")
     print("PASS on %s" % sys.platform)
     return 0
 
