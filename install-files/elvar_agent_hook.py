@@ -240,8 +240,8 @@ ENDS = ("revoked", "session_stop")
 # What a person reads when Elvar no longer takes this computer's token. A retired machine, a token
 # that ran out and a closed company are answered alike, so each is named, and both ways on.
 DISCONNECTED = ('an admin disconnected this computer, its token ran out, or your company was closed. '
-                'Ask your company, then run "elvar connect" to connect it again, or run '
-                '"elvar uninstall" in a terminal to take Elvar off this computer')
+                'To connect it again, run "elvar connect --replace" (on Windows: "elvar connect -Replace"). '
+                'To take Elvar off this computer, run "elvar uninstall". Stuck? help@elvarsystems.co.uk')
 
 # What a target is cut from, per Claude Code tool. The rest send their own name, as MCP tools do.
 TARGET_FIELD = {
@@ -1654,7 +1654,7 @@ def _pre() -> int:
     if gated:
         if kind == "unreachable" and _watching(cfg):
             return _unreached(state, row, value)
-        return refused("%s; a gated call fails closed" % value)
+        return refused("%s, so this was not run. Try again shortly. Stuck? help@elvarsystems.co.uk" % value)
     _spool_quiet(state, [dict(row, outcome="ran", reason=value)])
     return 0
 

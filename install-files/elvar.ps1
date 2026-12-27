@@ -60,6 +60,7 @@ function Row([string]$Label, [string]$Value) { Write-Host ('  ' + $Label.PadRigh
 function Fail([string]$Text, [int]$Code = 1) {
     Write-Host ''
     Write-Host ('  ' + ($Text -replace "`n", "`n  "))
+    Write-Host '  Stuck? Write to help@elvarsystems.co.uk'
     Write-Host ''
     exit $Code
 }

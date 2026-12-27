@@ -72,7 +72,7 @@ done
 command -v python3 >/dev/null 2>&1 || {
   echo "connect.sh: no python3 on PATH; the hook needs Python 3.9 or later" >&2; exit 1; }
 python3 -I -c 'import sys, ssl; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null || {
-  echo "connect.sh: python3 is older than 3.9 or has no ssl; the hook would refuse every call" >&2
+  echo "connect.sh: python3 could not run, is older than 3.9 or has no ssl; Elvar needs 3.9 or later. On a Mac, install Apple's Command Line Tools, then try again" >&2
   exit 1; }
 
 TOKEN_FILE="${ELVAR_DOOR_TOKEN_FILE:-$HOME/.elvar/agent-token}"
@@ -109,7 +109,7 @@ def row(label, value):
 def fail(text, code=1):
     if TTY:
         sys.stdout.write("\n")
-    sys.stderr.write("\n  " + text.replace("\n", "\n  ") + "\n\n")
+    sys.stderr.write("\n  " + text.replace("\n", "\n  ") + "\n  Stuck? Write to help@elvarsystems.co.uk\n\n")
     sys.exit(code)
 
 
