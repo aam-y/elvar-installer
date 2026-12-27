@@ -13,7 +13,8 @@ form (`curl ... | sh`; `irm` under Windows PowerShell 5.1), then:
   - the token and the door are where the installer says, and the token is in none of its output;
   - the installer made one call sent the hook's way, a read that records nothing;
   - the Claude Code hook, run as settings.json names it, asks the door about one tool call and
-    obeys the answer. On Windows, a token file any repository could have brought is refused, and
+    obeys the answer. A call the door holds is refused until it is approved, then runs once; one no
+    admin can approve is asked at the keyboard. On Windows, a token file any repository could have brought is refused, and
     uninstalling leaves no hook in settings.json;
   - on Windows, `elvar wire` where no Python is found installs one for this user and wires with it;
   - the MCP server wired into Cursor, run as mcp.json names it, carries one call to the door and
@@ -54,6 +55,9 @@ WINDOWS = os.name == "nt"
 ORG_ID = "aaaaaaaa-0000-4000-8000-000000000000"
 TOKEN = "elvar_mcp_" + "Ci0" * 14
 MARKER = "ci-smoke-marker"
+HOLD_ID = "1f2e3d4c-5b6a-4789-8abc-def012345678"
+HELD = "echo held-for-an-admin"  # the call the stand-in door holds until it is approved
+ASKED = "echo held-for-the-keyboard"  # the call it holds and no admin can approve
 TIMEOUT_S = 240  # _why: one installer command; it takes seconds, or a minute or two when it installs Python
 
 
@@ -96,6 +100,7 @@ class Fake(ThreadingHTTPServer):
         self.release: dict[str, bytes] = {}  # what an update asks for, by path
         self.calls: list[tuple[str, dict]] = []  # (verb, arguments) of each authorised call
         self.checks = 0  # how often the hook's own `check` was heard
+        self.approved = False  # whether an admin has approved the held call
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
     def answer(self, path, auth, req):
@@ -122,10 +127,21 @@ class Fake(ThreadingHTTPServer):
                 "version": "ci", "expires_at": expires.isoformat(), "unmatched": "gated",
                 "classes": [{"id": "gated", "gated": True, "match": [{"tool": "Bash"}]}]}}
         elif verb == "agent_act":
-            value = {"verdict": "deny", "decision": "deny", "reason": MARKER}
+            value = self.verdict(json.dumps(args))
         else:
             value = {"echo": MARKER}
         return 200, {"jsonrpc": "2.0", "id": req["id"], "result": {"structuredContent": value}}
+
+    def verdict(self, act: str) -> dict:
+        approvable = HELD in act
+        if not approvable and ASKED not in act:
+            return {"verdict": "deny", "decision": "deny", "reason": MARKER}
+        if approvable and self.approved:
+            self.approved = False  # an approval lets the call run once
+            return {"verdict": "allow", "decision": "allow"}
+        return {"verdict": "hold", "decision": "deny", "reason": MARKER,
+                "hold": {"id": HOLD_ID, "state": "pending", "approvable": approvable,
+                         "why_not": None if approvable else "admin"}}
 
 
 def check(ok, what: str, detail: str = ""):
@@ -346,6 +362,7 @@ def check_hook(home: Path, env: dict, door: Fake):
     check(said["permissionDecision"] == "deny" and MARKER in said["permissionDecisionReason"]
           and any(v == "agent_act" and a.get("tool") == "Bash" for v, a in door.calls),
           "the hook asked the door about the call and obeyed its answer", out)
+    check_held(argv, env, event, door)
     if WINDOWS:
         # this user's own file, as a clone's are, with its folder's permissions, as a clone's have
         planted = home / "planted-token"
@@ -367,6 +384,33 @@ def check_hook(home: Path, env: dict, door: Fake):
         check("is not on a drive of this computer" in p.stdout + p.stderr
               and ('"deny"' in p.stdout or p.returncode == 2) and len(door.calls) == asked,
               "a token file on the network is refused, and so is the call", p.stdout + p.stderr)
+
+
+def check_held(argv: list, env: dict, event: str, door: Fake):
+    """A held call: refused while an admin has it, run once when approved, then held again; one no
+    admin can approve is put to the person at the keyboard."""
+    def ask(command: str, what: str) -> str:
+        sent = json.loads(event)
+        sent.update(tool_input={"command": command}, tool_use_id=uuid.uuid4().hex)
+        return run(argv, env, what, json.dumps(sent))
+
+    def decided(out: str) -> tuple:
+        said = json.loads(out)["hookSpecificOutput"] if out.strip() else {}
+        return said.get("permissionDecision"), said.get("permissionDecisionReason", "")
+
+    def refused(out: str) -> bool:
+        decision, why = decided(out)
+        return decision == "deny" and "hold " + HOLD_ID[:8] in why
+
+    out = ask(HELD, "the hook answers a held call")
+    check(refused(out), "a call held for an admin is refused, naming the hold", out)
+    door.approved = True
+    out = ask(HELD, "the hook answers the same call once approved")
+    check(decided(out)[0] in (None, "allow"), "once an admin approves it, the same call runs", out)
+    out = ask(HELD, "the hook answers the same call again")
+    check(refused(out), "the approval does not let it run a second time", out)
+    out = ask(ASKED, "the hook answers a hold no admin can approve")
+    check(decided(out)[0] == "ask", "a hold no admin can approve is asked at the keyboard", out)
 
 
 def check_windows_without_python(home: Path, env: dict, door: Fake):
