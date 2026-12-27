@@ -48,6 +48,10 @@ import time
 import urllib.parse
 import uuid
 
+# The hook's own start, for the time each `pre` took (_record_time): the CPU the interpreter spent
+# before this line (its start, the imports, this file's compile) and the wall clock from here.
+_BOOT_S, _T0 = time.process_time(), time.monotonic()
+
 EVENTS = ("session-start", "pre", "post", "post-failure", "prompt", "session-end")
 LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost"})
 AGENT_SHELL = ("CLAUDECODE", "CODEX_SANDBOX", "CURSOR_AGENT", "GEMINI_CLI")  # set in an agent's own shell
@@ -93,6 +97,10 @@ TOKEN_FILE_MAX = 4096
 # the stop's only memory here: it ends no session (ENDS), so a person's Resume in the console
 # reaches every session at its next call.
 ORG_STOP_FILE = "org-stopped"
+# What each `pre` cost this computer, one line a call, never sent (_record_time). At TIMING_MAX
+# bytes it becomes TIMING_FILE + ".1", over the one before.
+TIMING_FILE = "timing.jsonl"
+TIMING_MAX = 1 << 20
 # A WATCHING BUSINESS NEVER FAILS CLOSED. Where the business only watches (the door's log-only:
 # `governance.enforce` false), the door allows every call whatever its Rules would say, so a gated
 # call the door cannot answer runs too, and its row is kept here and sent later. The hook knows
@@ -275,6 +283,8 @@ CUT_DROPS = [0]
 # Each decision this event's _deny printed, so _dispatch knows `pre` refused the call outright
 # (REFUSED_DIR). An `ask` is not one: under Claude Code the keyboard may still let it run.
 _SAID: list = []
+# Seconds each door call of this process took, answered or not (_record_time).
+_DOOR_S: list = []
 
 
 def _windows_parts():
@@ -828,6 +838,7 @@ def _cutoff(state: str, row: dict) -> threading.Timer:
     def cut():
         _unreached(state, row, "the hook ran out of time")
         _add_dropped(state, CUT_DROPS[0])
+        _record_time("cutoff")
         sys.stderr.flush()
         os._exit(0)
 
@@ -846,6 +857,26 @@ def _unreached(state: str, row: dict, why: str) -> int:
     sys.stderr.write("Elvar: the server could not answer; the business watches, so the call ran "
                      "and is sent later.\n")
     return 0
+
+
+def _record_time(outcome: str) -> None:
+    """One line for this `pre` in TIMING_FILE: what it cost and how it ended. It never changes the
+    call's answer: whatever goes wrong here is dropped."""
+    try:
+        line = {"ts": _now(), "session_key": _session_key(_read_event()), "outcome": outcome,
+                "boot_ms": round(_BOOT_S * 1000), "hook_ms": round((time.monotonic() - _T0) * 1000),
+                "door_ms": round(sum(_DOOR_S) * 1000), "door_calls": len(_DOOR_S)}
+        path = os.path.join(_state_dir(), TIMING_FILE)
+        try:
+            if os.path.getsize(path) >= TIMING_MAX:
+                os.replace(path, path + ".1")
+        except OSError:
+            pass
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(json.dumps(line, separators=(",", ":")) + "\n")
+    except Exception:  # noqa: BLE001, S110 - a measurement is never worth a refused call
+        pass
 
 
 # ── the late spool ────────────────────────────────────────────────────────────
@@ -1098,7 +1129,9 @@ def _call(cfg: dict, verb: str, args: dict, deadline: float):
         return "unreachable", "the server did not answer in time"
     body = json.dumps({"jsonrpc": "2.0", "id": int(time.time() * 1000) % 2_000_000_000,
                        "method": "tools/call", "params": {"name": verb, "arguments": args}})
+    sent = time.monotonic()
     status, raw = _post(cfg, body.encode("utf-8"), remaining)
+    _DOOR_S.append(time.monotonic() - sent)
     if status is None or status >= 500:
         return "unreachable", "the server could not be reached"
     if status == 401:
@@ -2130,10 +2163,15 @@ def _dispatch(event: str):
     if event == "prompt":
         return _prompt()
     if event == "pre":
-        code = _pre()
-        if "deny" in _SAID:
-            _remember_refused(_read_event())
-        return code
+        outcome = "error"
+        try:
+            code = _pre()
+            outcome = _SAID[-1] if _SAID else "allow"
+            if "deny" in _SAID:
+                _remember_refused(_read_event())
+            return code
+        finally:
+            _record_time(outcome)
     if event in ("post", "post-failure"):
         return _post_event(event == "post-failure")
     if event == "session-start":
@@ -2143,7 +2181,7 @@ def _dispatch(event: str):
 
 def main(argv: list) -> int:
     event = argv[1] if len(argv) > 1 else ""
-    del _RAW[:], _NOTICE[:], _SAID[:]
+    del _RAW[:], _NOTICE[:], _SAID[:], _DOOR_S[:]
     try:
         if event == "check":
             return _check()
