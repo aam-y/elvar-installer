@@ -129,7 +129,7 @@ class Ctx:
         lib = os.path.dirname(self.bridge)
         self.adapter = os.path.join(lib, edits.ADAPTER)
         self.plugin = os.path.join(lib, edits.PLUGIN)
-        self.hook = ntpath.join(ntpath.dirname(self.bridge), edits.MARK)  # Windows alone wires it here
+        self.hook = ntpath.join(ntpath.dirname(self.bridge), edits.RUN)  # Windows alone wires it here
         self.gateway = self._gateway()
 
     def connected(self):

@@ -15,6 +15,9 @@ import subprocess
 import urllib.parse
 
 MARK = "elvar_agent_hook.py"        # install.sh's mark for the hook's entries
+# What an entry runs. Its name holds MARK and begins as the hook's does, so MARK and SCRIPT of an older
+# version both know the entry.
+RUN = MARK + "_run.py"
 BRIDGE = "elvar_mcp_bridge.py"
 # The desktop app's one program (mantle/desktop), by the end of its path. Where its entries stand,
 # Elvar's are found by it, as the script's are by the names above.

@@ -51,6 +51,7 @@ WINDOWS = os.name == "nt"
 CLI = "elvar.ps1" if WINDOWS else "elvar"
 TRUST, KEPT = "update_trust.json", "update.json"
 HOOK = "elvar_agent_hook.py"
+RUN = "elvar_agent_hook.py_run.py"  # what the agent tool runs; it loads HOOK from beside itself
 # Beside LIB, so that each is moved in one step: what is being fetched, and what was here until an update has ended.
 NEXT, OLD = LIB + ".next", LIB + ".old"
 CTX, KEYS_CTX = "elvar-hook/1", "elvar-keys/1"
@@ -522,10 +523,13 @@ def _put(name, data=None):
 def settle(shell):
     """What is in LIB put to use: the CLI, and by its setup the agent tools. Setup's exit code."""
     _put(CLI)
+    _gone(_home("bin", "__pycache__"))  # compiled files nobody signed are never carried over
     code = setup(shell)
     # install.sh put a copy of the hook there. The new setup replaced it only if Claude Code's settings are the script's alone
     if not code and os.path.isfile(_home("bin", HOOK)):
         _put(HOOK)
+        if os.path.isfile(os.path.join(LIB, RUN)):
+            _put(RUN)
     return code
 
 
@@ -542,9 +546,9 @@ def _undisturbed():
 
 
 def _in_use():
-    """{name: bytes} of the CLI and the hook in ~/.elvar/bin."""
+    """{name: bytes} of the CLI, the hook and its launcher in ~/.elvar/bin."""
     held = {}
-    for name in (CLI, HOOK):
+    for name in (CLI, HOOK, RUN):
         if os.path.isfile(_home("bin", name)):
             with open(_home("bin", name), "rb") as f:
                 held[name] = f.read()
@@ -575,6 +579,10 @@ def swap(shell):
         except OSError as e:
             raise Refused("Close your agent tools and try again" if WINDOWS else
                           "%s could not be moved (%s)" % (LIB, e.strerror)) from e
+        # A version from before the launcher has none, and sessions already open still run it: it stays.
+        if os.path.isfile(os.path.join(OLD, RUN)) and not os.path.lexists(os.path.join(NEXT, RUN)):
+            with open(os.path.join(OLD, RUN), "rb") as f:
+                _write(os.path.join(NEXT, RUN), f.read())
         os.rename(NEXT, LIB)
         code = 1  # until it has ended well
         code = settle(shell)

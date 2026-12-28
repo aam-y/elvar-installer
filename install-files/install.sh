@@ -11,7 +11,8 @@
 #      in every session, so installing first would lock this user's Claude Code out of its tools.
 #      The console's Machines -> Register issues the token (it shows it once, with the line that
 #      says where to save it); provision_agent_token.py, beside this file, mints one by hand;
-#   2. copies elvar_agent_hook.py to ~/.elvar/bin/;
+#   2. copies elvar_agent_hook.py and elvar_agent_hook.py_run.py, which runs it, to
+#      ~/.elvar/bin/;
 #   3. writes to ~/.elvar/hook.conf (0600) what the hook will not take from its environment, since
 #      a repository's settings can set that: the door, when it is not Elvar's own, and the web
 #      proxy this shell (or, on a Mac, this computer's settings) names for the door, the one
@@ -35,7 +36,7 @@
 # covered: the hook binds the sessions started after it is installed.
 #
 # --uninstall takes the hook's entries and its env keys out of ~/.claude/settings.json (with a
-# backup) and deletes ~/.elvar/bin/elvar_agent_hook.py. It keeps the token file and the hook's
+# backup) and deletes the two files from ~/.elvar/bin. It keeps the token file and the hook's
 # state directory, so a reinstall picks up where it was; delete those by hand to forget them.
 #
 # POSIX sh and the python3 Claude Code's hooks already need; no other dependency.
@@ -145,11 +146,11 @@ if mode == "install":
         snip = json.load(f)
     # Full paths: a repository's env settings could set PATH or HOME for the session's hooks.
     python = shlex.quote(getattr(sys, "_base_executable", "") or sys.executable)
-    hook = shlex.quote(os.path.expanduser("~/.elvar/bin/elvar_agent_hook.py"))
+    hook = shlex.quote(os.path.expanduser("~/.elvar/bin/elvar_agent_hook.py_run.py"))
     for groups in snip["hooks"].values():
         for h in (h for group in groups for h in group["hooks"]):
             h["command"] = h["command"].replace("python3 -I", python + " -I").replace(
-                '"$HOME/.elvar/bin/elvar_agent_hook.py"', hook)
+                '"$HOME/.elvar/bin/elvar_agent_hook.py_run.py"', hook)
             # The path above goes when that Python is upgraded away; say what to do, not only refuse.
             h["command"] = h["command"].replace(
                 " || exit 2", " || { [ -x %s ] || echo %s >&2; exit 2; }" % (python, shlex.quote(
@@ -236,7 +237,8 @@ PY
   chmod 700 "$STAGE"
   mkdir "$STAGE/.elvar" "$STAGE/.elvar/bin"
   cp "$HOOK_SRC" "$STAGE/.elvar/bin/elvar_agent_hook.py"
-  chmod 644 "$STAGE/.elvar/bin/elvar_agent_hook.py"
+  cp "$HERE/elvar_agent_hook.py_run.py" "$STAGE/.elvar/bin/elvar_agent_hook.py_run.py"
+  chmod 644 "$STAGE/.elvar/bin/elvar_agent_hook.py" "$STAGE/.elvar/bin/elvar_agent_hook.py_run.py"
   # What it says of hook.conf goes to `said`, shown once that file is in place; `keep` is made
   # when it differs from the one there is.
   python3 -I - "$HOOK_SRC" "$HOME/.elvar/hook.conf" "$URL" "$DEFAULT_URL" "$STAGE" "$CHECK" <<'PY'
@@ -312,7 +314,7 @@ PY
     # the Python and the door the settings below give the hook
     PY="$(python3 -I -c 'import sys; print(getattr(sys, "_base_executable", "") or sys.executable)')"
     ELVAR_DOOR_TOKEN_FILE="$USE" ELVAR_DOOR_URL="$URL" \
-      "$PY" -I "$STAGE/.elvar/bin/elvar_agent_hook.py" check || {
+      "$PY" -I "$STAGE/.elvar/bin/elvar_agent_hook.py_run.py" check || {
       if [ "$HERE" = "$HOME/.elvar/lib/elvar" ]; then
         CONNECT="$HOME/.elvar/bin/elvar connect"; AGAIN="$HOME/.elvar/bin/elvar setup"
       else
@@ -333,13 +335,16 @@ PY
   fi
   put_in_place
   if [ ! -d "$BIN" ]; then mkdir -p "$BIN"; chmod 700 "$BIN"; fi
+  rm -rf "$BIN/__pycache__"  # a reinstall trusts no compiled file that was there
   mv -f "$STAGE/.elvar/bin/elvar_agent_hook.py" "$BIN/elvar_agent_hook.py"
+  mv -f "$STAGE/.elvar/bin/elvar_agent_hook.py_run.py" "$BIN/elvar_agent_hook.py_run.py"
 fi
 
 settings_edit
 
 if [ "$MODE" = uninstall ]; then
-  rm -f "$BIN/elvar_agent_hook.py"
+  rm -f "$BIN/elvar_agent_hook.py" "$BIN/elvar_agent_hook.py_run.py"
+  rm -rf "$BIN/__pycache__"
   # Nothing here goes out through the proxy any more, and its sign-in is a password.
   python3 -I - "$HOOK_SRC" "$HOME/.elvar/hook.conf" <<'PY' || echo "install.sh: ~/.elvar/hook.conf was not changed"
 import importlib.util, json, os, sys
