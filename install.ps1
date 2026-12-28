@@ -6,6 +6,8 @@
 #
 #     & ([scriptblock]::Create((irm https://get.elvarsystems.co.uk/install.ps1))) -Org <slug>
 #     ... -DryRun     say what would happen; change nothing
+#     ... -ExitCode   for a setup that runs the file itself (powershell -File install.ps1): end with a
+#                     non-zero exit code when the install did not finish. Never with `iex`.
 #     ... -Uninstall  take every Elvar MCP entry and the CLI out (the token is kept);
 #                     with -RemoveBackups, the config backups Elvar made too
 #
@@ -26,6 +28,7 @@
 #      call; a second run changes nothing.
 #
 # It never calls `exit`: piped to iex it runs in the person's own session, which must stay open.
+# With -ExitCode a failed run ends in `throw`, which `powershell -File` turns into exit code 1.
 # ASCII only: Windows PowerShell 5.1 reads a BOM-less file as ANSI.
 param(
     [switch]$DryRun,
@@ -37,13 +40,14 @@ param(
     [switch]$NoBrowser,
     [switch]$NoConnect,
     [switch]$RemoveBackups,
-    [string]$Origin = ''
+    [string]$Origin = '',
+    [switch]$ExitCode
 )
 
 # elvar-manifest: begin (written by mantle/hook/build_installer.py; never edit by hand)
 $ElvarManifest = @'
 3c22542e2fac2e442ac96f2a16a141b48b4b2fe82cf2bc9995a4b22bfd783a33  elvar.ps1
-c4b340fa759703bbbeb872f1c5f77e275521fce090f87a85cfa2e9148612435a  elvar_agent_hook.py
+4ecbd41d3f94009b46c9168e8e7961afda9e7347711e34f44cfff3f350057be8  elvar_agent_hook.py
 f9d515f4187ba175fcce2a1dc84b4472a6fd15ba6d2ff4049c1084cb11fa5267  elvar_agent_hook.py_run.py
 f6ecbe8f5d4e22f0d2cac8bdc1521a082d07f1738d104acedbc8814ea1c67159  elvar_wire.py
 22ef2ee9b9f97e279610ac4655255984fc98c32c4925b5c2205e2f38ad88dad7  elvar_wire_edits.py
@@ -58,6 +62,7 @@ function Install-Elvar {
         [switch]$Replace, [switch]$NoBrowser, [switch]$NoConnect, [switch]$RemoveBackups,
         [string]$Origin)
     $ErrorActionPreference = 'Stop'
+    $script:ElvarFinished = $false
     if (-not $Origin) { $Origin = if ($env:ELVAR_INSTALL_ORIGIN) { $env:ELVAR_INSTALL_ORIGIN } else { 'https://app.elvarsystems.co.uk' } }
     if (-not $Org -and $env:ELVAR_ORG) { $Org = $env:ELVAR_ORG }
     if ($env:ELVAR_DRY_RUN -eq '1') { $DryRun = $true }
@@ -161,11 +166,13 @@ function Install-Elvar {
             } finally { Remove-Item Env:\ELVAR_LIB -ErrorAction SilentlyContinue }
             Write-Host '  Dry run: nothing on this machine was changed.'
             Write-Host ''
+            $script:ElvarFinished = $true
             return
         }
         if ($Uninstall) {
             $env:ELVAR_LIB = $stage
-            try { & $psExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $stage 'elvar.ps1') uninstall @purge }
+            try { & $psExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $stage 'elvar.ps1') uninstall @purge
+                  $script:ElvarFinished = ($LASTEXITCODE -eq 0) }
             finally { Remove-Item Env:\ELVAR_LIB -ErrorAction SilentlyContinue }
             return
         }
@@ -217,6 +224,7 @@ function Install-Elvar {
         }
         Write-Host '  Later: elvar status, elvar wire (after adding a tool), elvar uninstall.'
         Write-Host ''
+        $script:ElvarFinished = $true
     } catch [System.InvalidOperationException] {
         Write-Host ''
         Write-Host ('  ' + $_.Exception.Message)
@@ -229,3 +237,4 @@ function Install-Elvar {
 Install-Elvar -DryRun:$DryRun -Uninstall:$Uninstall -Org $Org -Name $Name -Url $Url `
     -Replace:$Replace -NoBrowser:$NoBrowser -NoConnect:$NoConnect -RemoveBackups:$RemoveBackups `
     -Origin $Origin
+if ($ExitCode -and -not $script:ElvarFinished) { throw 'Elvar install did not finish (see the lines above).' }

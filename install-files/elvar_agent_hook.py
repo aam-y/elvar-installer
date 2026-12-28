@@ -242,11 +242,25 @@ REFUSED_REASON = "refused by Elvar before it ran, so it did not run"
 # person stopped this one session). The business's stop (`stop`, a 403 with `checkpoint`) refuses
 # every call and prompt while it lasts and ends no session: it lasts until the Resume.
 ENDS = ("revoked", "session_stop")
+# A 401 DOES NOT SAY WHY. The door refuses a token that ran out in the words it refuses a revoked one
+# in, so either ends the session here. A stop is kept in stopped/ and nothing here ever removes it. A
+# 401 is kept apart, one empty file per (session, token refused), named by the token's SHA-256 (what
+# the door itself keeps of it), so no 401 can take a stop's place and lifting one cannot lift another.
+# Once this machine holds a new token, the door is asked whether the session may go on
+# (`after_lapse`, naming every token refused), and it answers from the business's own record: only
+# where each ran out by itself are those files, and no others, removed. Its no is kept as a stop.
+# Silence, or a door that does not know the question, leaves the session ended.
 # What a person reads when Elvar no longer takes this computer's token. A retired machine, a token
 # that ran out and a closed company are answered alike, so each is named, and both ways on.
 DISCONNECTED = ('an admin disconnected this computer, its token ran out, or your company was closed. '
                 'To connect it again, run "elvar connect --replace" (on Windows: "elvar connect -Replace"). '
                 'To take Elvar off this computer, run "elvar uninstall". Stuck? help@elvarsystems.co.uk')
+ENDED_401 = DISCONNECTED  # the words a remembered 401 is refused with
+ENDED_401_DIR = "token-refused"
+TOKENS_ASKED_MAX = 8  # the door's own bound (mantle/door/token_lapse.py TOKENS_MAX)
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+WENT_ON = "token_lapsed"
+KEPT_ENDED = "refused"
 
 # What a target is cut from, per Claude Code tool. The rest send their own name, as MCP tools do.
 TARGET_FIELD = {
@@ -593,7 +607,7 @@ def _redact(text: str) -> str:
 
 def _state_dir() -> str:
     path = os.path.expanduser(os.environ.get("ELVAR_AGENT_HOOK_STATE", "").strip() or DEFAULT_STATE)
-    for sub in ("", "stopped", "sessions", REFUSED_DIR):
+    for sub in ("", "stopped", "sessions", REFUSED_DIR, ENDED_401_DIR):
         d = os.path.join(path, sub)
         if not os.path.isdir(d):
             os.makedirs(d, mode=0o700, exist_ok=True)
@@ -631,14 +645,64 @@ def _stopped(state: str, key: str):
     so a session a person stopped stays stopped offline. Never the business's stop (ORG_STOP_FILE)."""
     path = os.path.join(state, "stopped", key)
     if not os.path.lexists(path):
-        return None
+        return ENDED_401 if _tokens_refused(state, key) else None
     marker = _read_json(path)
     reason = marker.get("reason") if isinstance(marker, dict) else None
     return reason if isinstance(reason, str) and reason else "this session was stopped"
 
 
-def _mark_stopped(state: str, key: str, reason: str) -> None:
+def _token_sha256(cfg: dict) -> str:
+    return hashlib.sha256(cfg["token"].encode("utf-8")).hexdigest()
+
+
+def _token_refused_path(state: str, key: str, token_sha256: str) -> str:
+    return os.path.join(state, ENDED_401_DIR, "%s.%s" % (
+        hashlib.sha256(key.encode("utf-8")).hexdigest()[:40], token_sha256))
+
+
+def _tokens_refused(state: str, key: str) -> list:
+    """The SHA-256 of each token this session was refused with (401), from the files' names."""
+    folder, lead = os.path.split(_token_refused_path(state, key, ""))
+    try:
+        return sorted(n[len(lead):] for n in os.listdir(folder) if n.startswith(lead))
+    except FileNotFoundError:
+        return []
+
+
+def _mark_stopped(cfg: dict, state: str, key: str, kind: str, reason: str) -> None:
+    """Remember that this session ended: `revoked` (a 401) beside the token it was, anything else
+    for good."""
+    if kind == "revoked":
+        path = _token_refused_path(state, key, _token_sha256(cfg))
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600))
+        return
     _write_private(os.path.join(state, "stopped", key), json.dumps({"reason": reason, "at": _now()}))
+
+
+def _goes_on(cfg: dict, state: str, key: str, payload: dict, deadline: float) -> None:
+    """A session ended by a 401 alone, on a machine that now holds another token: ask the door
+    whether it may go on (ENDED_401_DIR), and keep its answer. Only its yes removes anything,
+    and only what was asked about; the caller reads _stopped again."""
+    if cfg is None or os.path.lexists(os.path.join(state, "stopped", key)):
+        return
+    tokens = _tokens_refused(state, key)
+    if (not 1 <= len(tokens) <= TOKENS_ASKED_MAX or _token_sha256(cfg) in tokens
+            or not all(SHA256_HEX.fullmatch(t) for t in tokens)):
+        return
+    kind, value = _open(cfg, state, key, payload, deadline, after_lapse=tokens)
+    try:
+        if kind == "ok":
+            for t in tokens:
+                try:
+                    os.unlink(_token_refused_path(state, key, t))
+                except FileNotFoundError:  # a parallel call had the same answer
+                    pass
+            sys.stderr.write("Elvar: this computer was connected again and the last connection had only "
+                             "run out, so this session goes on.\n")
+        elif kind == KEPT_ENDED or kind in ENDS:
+            _mark_stopped(cfg, state, key, kind, value)
+    except OSError as exc:
+        sys.stderr.write(_redact("Elvar: the server's answer could not be kept: %s\n" % exc))
 
 
 def _refused_path(state: str, key: str, tool_use_id):
@@ -830,7 +894,8 @@ def _watching_machine(cfg: dict, state: str) -> bool:
     if _org_stopped(state):
         return False
     try:
-        if os.listdir(os.path.join(state, "stopped")):
+        if (os.listdir(os.path.join(state, "stopped"))
+                or os.listdir(os.path.join(state, ENDED_401_DIR))):
             return False
     except FileNotFoundError:
         pass
@@ -1142,7 +1207,7 @@ def _call(cfg: dict, verb: str, args: dict, deadline: float):
     if status is None or status >= 500:
         return "unreachable", "the server could not be reached"
     if status == 401:
-        return "revoked", DISCONNECTED
+        return "revoked", ENDED_401
     if status == 403:
         try:
             obj = _json_body(raw)
@@ -1260,9 +1325,11 @@ def _git(cwd: str, args: list, deadline: float):
     return out.strip() or None
 
 
-def _open(cfg: dict, state: str, key: str, payload: dict, deadline: float):
+def _open(cfg: dict, state: str, key: str, payload: dict, deadline: float, after_lapse=None):
     """agent_session_open. Returns (kind, value) as _call does; on ok the policy is saved and
-    value is the compiled policy, or the kind is `nopolicy` when the door's policy is unknown."""
+    value is the compiled policy, or the kind is `nopolicy` when the door's policy is unknown.
+    `after_lapse` (tokens) asks _goes_on's question: `ok` then means the door said yes to it,
+    KEPT_ENDED that it said no, and an answer that says neither (an older door) is `malformed`."""
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else os.getcwd()
     top = _git(cwd, ["rev-parse", "--show-toplevel"], deadline)
     model = payload.get("model")
@@ -1272,11 +1339,16 @@ def _open(cfg: dict, state: str, key: str, payload: dict, deadline: float):
         "agent": model if isinstance(model, str) else None, "source": _source(),
         "repo": os.path.basename(top) if top else None,
         "branch": _git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"], deadline),
+        **({"after_lapse": after_lapse} if after_lapse else {}),
     }, deadline)
     _learn(state, kind, value, asked)
     _learn_mode(state, _business(cfg), kind, value, asked, act=False)
     if kind != "ok":
         return kind, value
+    if after_lapse and value.get("after_lapse") != WENT_ON:
+        if value.get("after_lapse") == KEPT_ENDED:
+            return KEPT_ENDED, "this session stays ended: %s" % _reason(value, "no reason given")
+        return "malformed", "the server did not say whether this session may go on"
     compiled = _compile(value.get("policy"), _dt.datetime.now(_dt.timezone.utc))
     if compiled is None:
         return "nopolicy", "the server's policy is malformed or expired"
@@ -1576,7 +1648,7 @@ def _pre() -> int:
         if kind == "stop":
             return refused(reason, stop=True)
         try:
-            _mark_stopped(state, key, reason)
+            _mark_stopped(cfg, state, key, kind, reason)
         except OSError as exc:
             sys.stderr.write(_redact("Elvar: the stop could not be remembered: %s\n" % exc))
         return _deny(reason, stop=True)
@@ -1590,6 +1662,11 @@ def _pre() -> int:
         return refused("%s (heard before the server went quiet; it holds until the server answers)"
                        % held, stop=True)
 
+    if _stopped(state, key):
+        _goes_on(cfg, state, key, payload, deadline)
+        if cfg is not None:
+            # as after an hourly policy refresh, below: the act has a deadline of its own
+            deadline = min(time.monotonic() + cfg["timeout"], started + TIMEOUT_RANGE_S[1])
     stopped = _stopped(state, key)
     if stopped:
         return refused(stopped, stop=True)
@@ -1691,7 +1768,7 @@ def _post_event(failed: bool) -> int:
         return 0
     kind, value = _act(cfg, state, row, time.monotonic() + cfg["timeout"])
     if kind in ENDS:
-        _mark_stopped(state, key, value)
+        _mark_stopped(cfg, state, key, kind, value)
         _stopped_line(value)
     elif kind != "ok":
         # the business's stop included: the call ran, and the door did not take its row
@@ -1716,14 +1793,16 @@ def _prompt() -> int:
         _emit({"decision": "block", "reason": "Elvar: " + reason})
         return 0
 
+    cfg = _config()
+    if cfg is not None and _stopped(state, key):
+        _goes_on(cfg, state, key, payload, time.monotonic() + cfg["timeout"])
     stopped = _stopped(state, key)
     if stopped:
         return block(stopped)
-    cfg = _config()
     if cfg is not None:
         kind, value = _open(cfg, state, key, payload, time.monotonic() + cfg["timeout"])
         if kind in ENDS:
-            _mark_stopped(state, key, value)
+            _mark_stopped(cfg, state, key, kind, value)
         if kind == "stop" or kind in ENDS:
             return block(value)
     held = _org_stopped(state)
@@ -2051,7 +2130,7 @@ def _session_start() -> int:
         return 0
     kind, value = _open(cfg, state, key, payload, time.monotonic() + cfg["timeout"])
     if kind in ENDS:
-        _mark_stopped(state, key, value)
+        _mark_stopped(cfg, state, key, kind, value)
     if kind == "stop" or kind in ENDS:
         _stopped_line(value)
     elif kind != "ok":
