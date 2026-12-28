@@ -156,6 +156,11 @@ VERDICTS = ("allow", "deny", "hold")
 GOVERNED_OFF_TOOL = "elvar:governance_off"
 GOVERNED_OFF_REFUSED_TOOL = "elvar:governance_off_refused"
 LAUNCH_ENV = "the environment Claude Code was launched with"
+# `--no-off` after the event name, which an administrator writes into the commands of managed
+# settings: ELVAR_GOVERNED=off is refused however it was set, and the door is Elvar's own, whatever
+# hook.conf or the environment names (either could name a door that allows everything).
+NO_OFF_ARG = "--no-off"
+_NO_OFF = [False]
 # How far up from the project and working directories a .claude/ settings file is looked for.
 # Looking further than Claude Code does can only refuse an off, never honour one.
 SETTINGS_WALK_MAX = 64
@@ -507,6 +512,8 @@ def _door_url(read=None):
     environment alone named. `note` says why the environment was not obeyed, or None."""
     conf, problem = read or _hook_conf()
     named = conf.get("door_url").strip() if isinstance(conf.get("door_url"), str) else ""
+    if _NO_OFF[0]:
+        conf, named = {}, ""
     fallback = named or DEFAULT_DOOR_URL
     env = os.environ.get("ELVAR_DOOR_URL", "").strip()
     note = ("%s, so it is ignored" % problem) if problem else None
@@ -1907,6 +1914,34 @@ def _launch_off_honoured(payload: dict) -> bool:
         return False
 
 
+def _refused_why(event: str, payload: dict, marked: str | None, honoured: bool) -> str | None:
+    """Why this session's off is refused, or None when it is honoured. `marked` is the file an
+    earlier refusal left."""
+    if marked:
+        seen = _read_json(marked)
+        where = seen.get("source") if isinstance(seen, dict) else None
+        return where if isinstance(where, str) else "earlier this session"
+    if _NO_OFF[0]:
+        return "this computer's managed settings forbid it"
+    if event != "session-start":
+        return None if honoured else (
+            "first seen after the session started, not at its SessionStart (a settings "
+            "file Claude Code reloaded can put it there)")
+    try:
+        return _settings_off(payload)
+    except Exception as exc:  # noqa: BLE001 - unchecked is refused, never honoured
+        return "the settings files could not be checked (%s)" % type(exc).__name__
+
+
+def _refused_words(where: str) -> str:
+    words = "Elvar stays on: ELVAR_GOVERNED=off is refused, %s" % where
+    if _NO_OFF[0]:
+        return words + "; the record says so."
+    return words + (". Only the environment Claude Code is launched with can switch it off, never a "
+                    "settings file a repository or an agent can write; the record says so. To run "
+                    "one session without Elvar, a person launches it: ELVAR_GOVERNED=off claude")
+
+
 def _off_refused(event: str, payload: dict) -> bool:
     """True when ELVAR_GOVERNED=off is refused, and governance then stays on for this event. The
     off is decided at SessionStart alone: a settings file sets it there (or could not be judged),
@@ -1924,26 +1959,10 @@ def _off_refused(event: str, payload: dict) -> bool:
     except Exception:  # noqa: BLE001 - no session to decide for: on is the safe side
         return True
     try:
-        if marked:
-            seen = _read_json(mark)
-            where = seen.get("source") if isinstance(seen, dict) else None
-            where = where if isinstance(where, str) else "earlier this session"
-        elif event != "session-start":
-            if honoured:
-                return False
-            where = ("first seen after the session started, not at its SessionStart (a settings "
-                     "file Claude Code reloaded can put it there)")
-        else:
-            try:
-                where = _settings_off(payload)
-            except Exception as exc:  # noqa: BLE001 - unchecked is refused, never honoured
-                where = "the settings files could not be checked (%s)" % type(exc).__name__
-            if where is None:
-                return False
-        words = ("Elvar stays on: ELVAR_GOVERNED=off is refused, %s. Only the "
-                 "environment Claude Code is launched with can switch it off, never a settings "
-                 "file a repository or an agent can write; the record says so. To run one session "
-                 "without Elvar, a person launches it: ELVAR_GOVERNED=off claude" % where)
+        where = _refused_why(event, payload, mark if marked else None, honoured)
+        if where is None:
+            return False
+        words = _refused_words(where)
         if not marked:
             _write_private(mark, json.dumps({"at": _now(), "source": where}))
             _spool_quiet(state, [{
@@ -2179,8 +2198,29 @@ def _dispatch(event: str):
     return _session_end()
 
 
+def _ran_through_fault(why: str) -> bool:
+    """True when the hook itself failed on a `pre` and this computer last heard that the business
+    only watches, with no stop held: the call then runs and is kept, or counted, as unrecorded. A
+    watch must never stop the work for a fault of the hook's own. Anything this cannot read
+    answers False, and the call is refused as before."""
+    try:
+        cfg, state = _config(), _state_dir()
+        if cfg is None or not _watching_machine(cfg, state):
+            return False
+        try:
+            _add_dropped(state, 1)
+        except OSError:
+            pass
+        sys.stderr.write(_redact("Elvar: the hook failed (%s); the business watches, so the call "
+                                 "ran and is counted as unrecorded.\n" % why))
+        return True
+    except Exception:  # noqa: BLE001 - unknown is not a watch
+        return False
+
+
 def main(argv: list) -> int:
     event = argv[1] if len(argv) > 1 else ""
+    _NO_OFF[0] = NO_OFF_ARG in argv[2:]
     del _RAW[:], _NOTICE[:], _SAID[:], _DOOR_S[:]
     try:
         if event == "check":
@@ -2193,6 +2233,8 @@ def main(argv: list) -> int:
                 _emit({})  # nothing else was printed: the notice goes alone
             return code
     except BaseException as exc:  # noqa: BLE001 - see below
+        if event == "pre" and isinstance(exc, Exception) and _ran_through_fault(type(exc).__name__):
+            return 0
         # Claude Code lets a tool call through on any exit but 2 (https://code.claude.com/docs/en/hooks,
         # read 2026-10-06), so a traceback on `pre` would be an allow. Every other event never blocks.
         try:
