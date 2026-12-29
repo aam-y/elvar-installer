@@ -13,6 +13,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import urllib.parse
 
 MARK = "elvar_agent_hook.py"        # install.sh's mark for the hook's entries
@@ -41,6 +42,9 @@ CLAUDE_DOOR = "ELVAR_DOOR_URL"      # install.sh's: kept when the app takes over
 # The first Claude Code that blocks a call when its hook fails to run (`onFailure`). An entry with no
 # shell has no `|| exit 2`, so on an older one a hook that cannot start would let calls through.
 CLAUDE_MIN = (2, 1, 295)
+# An event Claude Code has from this version. An older one warns at every start about an event it does
+# not know, so it is wired only where the installed version has it (install.sh does the same).
+CLAUDE_SKILL_EVENT, CLAUDE_SKILL_MIN = "PreSkillShellCommand", (2, 1, 332)
 TOML_BEGIN = "# >>> elvar: managed by `elvar wire`; `elvar uninstall` takes it out >>>"
 TOML_END = "# <<< elvar <<<"
 ADAPTER = "elvar_harness.py"
@@ -360,20 +364,30 @@ def _claude_entry(h, event):
     return entry
 
 
-def _refuse_old_claude(again):
-    """Refused when the Claude Code on PATH says it is older than CLAUDE_MIN."""
+def _claude_version():
+    """What the Claude Code on PATH says its version is, or None."""
     exe = shutil.which("claude")
+    if not exe:  # an app opened from the desktop has a short PATH: the usual places, by their whole path
+        places = [os.path.expanduser(p) for p in ("~/.local/bin/claude", "~/.claude/local/claude")]
+        if sys.platform == "darwin":
+            places += ["/opt/homebrew/bin/claude", "/usr/local/bin/claude"]
+        exe = next((p for p in places if os.access(p, os.X_OK)), None)
     if not exe or not os.path.isabs(exe):  # not one found in the working folder
-        return
+        return None
     try:
         said = subprocess.run([exe, "--version"], stdin=subprocess.DEVNULL, capture_output=True,
                               text=True, timeout=20, check=False).stdout
     except (OSError, ValueError, subprocess.SubprocessError):
-        return
+        return None
     m = re.match(r"\s*(\d+)\.(\d+)\.(\d+)", said)
-    if m and tuple(map(int, m.groups())) < CLAUDE_MIN:
-        raise Refused("Claude Code %s is too old for Elvar to hold its calls on Windows; update "
-                      "it to %d.%d.%d or later, then %s" % ((m.group(0).strip(),) + CLAUDE_MIN + (again,)))
+    return tuple(map(int, m.groups())) if m else None
+
+
+def _refuse_old_claude(version, again):
+    """Refused when the Claude Code on PATH says it is older than CLAUDE_MIN."""
+    if version and version < CLAUDE_MIN:
+        raise Refused("Claude Code %d.%d.%d is too old for Elvar to hold its calls on Windows; update "
+                      "it to %d.%d.%d or later, then %s" % (version + CLAUDE_MIN + (again,)))
 
 
 def _claude_groups(groups, path, ours=_claude_ours):
@@ -392,14 +406,19 @@ def _claude_groups(groups, path, ours=_claude_ours):
     return kept
 
 
-def _claude_add(hooks, env, h):
+def _claude_add(hooks, env, h, had_skill):
+    version = _claude_version()
     if not (h["program"] and h["shell"]):
-        _refuse_old_claude(h["again"])
+        _refuse_old_claude(version, h["again"])
     for claude_event, event in CLAUDE_EVENTS:
         group = {"hooks": [_claude_entry(h, event)]}
         if "ToolUse" in claude_event:
             group = dict({"matcher": "*"}, **group)
         hooks.setdefault(claude_event, []).append(group)
+    # where the version cannot be asked (an app or an updater with no `claude` on PATH), what was wired stays
+    if version >= CLAUDE_SKILL_MIN if version else had_skill:
+        hooks.setdefault(CLAUDE_SKILL_EVENT, []).append(
+            {"matcher": "Bash|PowerShell", "hooks": [_claude_entry(h, "pre")]})
     env["ELVAR_AGENT_HOOK_SOURCE"] = "user"
     if h["token_file"]:
         env["ELVAR_DOOR_TOKEN_FILE"] = os.path.expanduser(h["token_file"])
@@ -465,7 +484,9 @@ def _claude_edit(raw, h, mode, path):
     env = {k: v for k, v in env.items() if not (had and k in ours)}
     had = had or env != cur.get("env", {}) or helper != cur.get("apiKeyHelper")
     if mode == "wire":
-        _claude_add(hooks, env, h)
+        had_skill = any(_claude_ours(x) for group in cur.get("hooks", {}).get(CLAUDE_SKILL_EVENT, [])
+                        if isinstance(group, dict) for x in (group["hooks"] if isinstance(group.get("hooks"), list) else []))
+        _claude_add(hooks, env, h, had_skill)
         if g:
             helper = _models_in(env, helper, g, h["program"], h["shell"])
     new = dict(cur, apiKeyHelper=helper) if helper else {k: v for k, v in cur.items() if k != "apiKeyHelper"}

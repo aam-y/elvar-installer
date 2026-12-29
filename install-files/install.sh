@@ -85,7 +85,7 @@ case "$TOKEN_FILE" in "~/"*) TOKEN_FILE="$HOME/${TOKEN_FILE#??}" ;; esac
 # what the real one would.
 settings_edit() {
 python3 -I - "$SETTINGS" "$SNIPPET" "$URL" "$MODE" "${ELVAR_DOOR_TOKEN_FILE:-}" "${1:-}" <<'PY'
-import json, os, re, shlex, shutil, sys, time
+import json, os, re, shlex, shutil, subprocess, sys, time
 
 settings, snippet, url, mode, token_file, only = sys.argv[1:7]
 MARK = "elvar_agent_hook.py"
@@ -119,6 +119,7 @@ if "hooks" in new and not isinstance(new["hooks"], dict):
     die("%s has a `hooks` that is not an object" % settings)
 
 # Take ours out, wherever they are: a group left with no hook of its own goes with them.
+had_skill = False
 for event in list(hooks):
     groups = hooks[event] if isinstance(hooks[event], list) else []
     kept = []
@@ -129,6 +130,7 @@ for event in list(hooks):
             continue
         mine = [h for h in inner if isinstance(h, dict)
                 and (MARK in str(h.get("command", "")) or APP.search(str(h.get("command", ""))))]
+        had_skill = had_skill or bool(mine) and event == "PreSkillShellCommand"
         if not mine:
             kept.append(group)
         elif len(mine) < len(inner):
@@ -156,6 +158,18 @@ if mode == "install":
                 " || exit 2", " || { [ -x %s ] || echo %s >&2; exit 2; }" % (python, shlex.quote(
                     "Elvar: the Python this hook runs with is gone, so calls are refused. "
                     "Run the Elvar installer again.")))
+    # An event Claude Code has from 2.1.332. An older one warns at every start about an event it does not
+    # know, so ask first (elvar_wire_edits.py does the same).
+    exe, said = shutil.which("claude"), ""
+    if exe and os.path.isabs(exe) and only != "try":  # not one found in the working folder
+        try:
+            said = subprocess.run([exe, "--version"], stdin=subprocess.DEVNULL, capture_output=True,
+                                  text=True, timeout=20, check=False).stdout
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    m = re.match(r"\s*(\d+)\.(\d+)\.(\d+)", said)
+    if tuple(map(int, m.groups())) >= (2, 1, 332) if m else had_skill:
+        snip["hooks"]["PreSkillShellCommand"] = [dict(g, matcher="Bash|PowerShell") for g in snip["hooks"]["PreToolUse"]]
     for event, groups in snip["hooks"].items():
         hooks.setdefault(event, []).extend(groups)
     env.update(snip["env"])
