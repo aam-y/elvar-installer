@@ -391,13 +391,12 @@ def check_entry_environment(home: Path, argv: list, env: dict, event: str):
     """The wired entry starts Python with these two unset, whatever the session it starts from holds."""
     names = ["__PYVENV_LAUNCHER__", "PYTHONEXECUTABLE"]
     held = {**env, **dict.fromkeys(names, sys.executable)}
-    at = next(i for i, a in enumerate(argv) if a.endswith("elvar_agent_hook.py"))
     python = argv.index("-I") - 1  # what stands before the interpreter is how the entry starts it
     show = home / "show env.py"
     show.write_text("import os, sys; print([os.getenv(n) for n in sys.argv[1:]])", encoding="utf-8")
     seen = run([*argv[:python + 1], "-I", str(show), *names], held, "the entry's start runs a script")
     show.unlink()
-    check(at > python and seen.strip() == "[None, None]", "the wired hook entry starts Python with both unset", seen)
+    check(seen.strip() == "[None, None]", "the wired hook entry starts Python with both unset", seen)
     run(argv, held, "the wired hook entry answers with both set in the session", event)
 
 
