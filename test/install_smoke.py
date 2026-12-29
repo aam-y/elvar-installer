@@ -469,6 +469,16 @@ def windows(door: Fake, home: Path, env: dict):
     check_hook(home, env, door)
 
 
+def check_windows_exit_code(tmp: Path, env: dict, door: Fake):
+    """A setup of another product runs the file with -ExitCode and believes its exit code."""
+    script = tmp / "install.ps1"
+    script.write_bytes((PUBLIC / "install.ps1").read_bytes())
+    file = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script),
+            "-ExitCode"]
+    run([*file, "-Origin", "http://example.test"], env, "a refused install.ps1 -ExitCode says so", code=1)
+    run([*file, "-Url", door.url + "/mcp", "-NoBrowser"], env, "a finished install.ps1 -ExitCode says so")
+
+
 def main() -> int:
     if WINDOWS and os.environ.get("GITHUB_ACTIONS") != "true":
         raise SystemExit("refused: on Windows this installs into the real profile; CI only")
@@ -486,6 +496,7 @@ def main() -> int:
         if WINDOWS:
             check_windows_without_python(home, env, door)
             check_windows_uninstall(home, env)
+            check_windows_exit_code(Path(tmp), env, door)
     door.shutdown()
     check(sorted(PUBLIC.rglob("*")) == served, "the folder that is served has no other file in it")
     print("PASS on %s" % sys.platform)

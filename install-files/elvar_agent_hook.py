@@ -1543,12 +1543,27 @@ def _emit(obj: dict) -> None:
     sys.stdout.flush()
 
 
+CURSOR_REFUSES = ("held: this call needs your yes at the keyboard, and Cursor would run it without asking, "
+                  "so it is refused here. Run it in Claude Code, where you are asked.")
+
+
+def _under_cursor() -> bool:
+    """Cursor loads Claude Code's hooks and does not enforce "ask" on them (its hook documents, read
+    2026-12-28). It hands every hook `cursor_version` in the event."""
+    try:
+        return bool(_RAW) and "cursor_version" in _read_event()
+    except (ValueError, Unexpected):
+        return False
+
+
 def _deny(reason: str, stop: bool = False, decision: str = "deny") -> int:
     # Never permissionDecision "allow": that skips the person's own permission prompt and so
     # widens what runs (https://code.claude.com/docs/en/hooks, read 2026-10-06). An allow is
     # silence, which leaves Claude Code's own permissions in force. A hold only the keyboard can
     # answer is "ask": Claude Code puts the call to the person at the keyboard, and their answer
     # releases or refuses it. A hold an admin answers is a plain deny (_held).
+    if decision == "ask" and _under_cursor():
+        decision, reason = "deny", CURSOR_REFUSES
     out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,
                                   "permissionDecisionReason": "Elvar: " + reason}}
     _SAID.append(decision)
