@@ -52,6 +52,7 @@ CLI = "elvar.ps1" if WINDOWS else "elvar"
 TRUST, KEPT = "update_trust.json", "update.json"
 HOOK = "elvar_agent_hook.py"
 RUN = "elvar_agent_hook.py_run.py"  # what the agent tool runs; it loads HOOK from beside itself
+HOLD = "elvar_hook_hold.py"  # keeps HOOK's connection open between calls
 # Beside LIB, so that each is moved in one step: what is being fetched, and what was here until an update has ended.
 NEXT, OLD = LIB + ".next", LIB + ".old"
 CTX, KEYS_CTX = "elvar-hook/1", "elvar-keys/1"
@@ -528,8 +529,9 @@ def settle(shell):
     # install.sh put a copy of the hook there. The new setup replaced it only if Claude Code's settings are the script's alone
     if not code and os.path.isfile(_home("bin", HOOK)):
         _put(HOOK)
-        if os.path.isfile(os.path.join(LIB, RUN)):
-            _put(RUN)
+        for part in (RUN, HOLD):
+            if os.path.isfile(os.path.join(LIB, part)):
+                _put(part)
     return code
 
 
@@ -546,9 +548,9 @@ def _undisturbed():
 
 
 def _in_use():
-    """{name: bytes} of the CLI, the hook and its launcher in ~/.elvar/bin."""
+    """{name: bytes} of the CLI and the hook's files in ~/.elvar/bin."""
     held = {}
-    for name in (CLI, HOOK, RUN):
+    for name in (CLI, HOOK, RUN, HOLD):
         if os.path.isfile(_home("bin", name)):
             with open(_home("bin", name), "rb") as f:
                 held[name] = f.read()

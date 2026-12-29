@@ -34,14 +34,11 @@ from __future__ import annotations
 import binascii
 import datetime as _dt
 import hashlib
-import http.client
 import json
 import os
 import re
 import socket
-import ssl
 import stat
-import subprocess
 import sys
 import threading
 import time
@@ -52,6 +49,21 @@ import uuid
 # before this line (its start, the imports, this file's compile) and the wall clock from here.
 _BOOT_S, _T0 = time.process_time(), time.monotonic()
 
+def _net() -> None:
+    """The network's own modules, loaded when a call first needs them: most calls are carried by the
+    resident (elvar_hook_hold.py) and load neither."""
+    global http, ssl
+    import http.client
+    import ssl
+
+
+def __getattr__(name: str):
+    if name in ("http", "ssl"):
+        _net()
+        return globals()[name]
+    raise AttributeError(name)
+
+
 EVENTS = ("session-start", "pre", "post", "post-failure", "prompt", "session-end")
 LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost"})
 AGENT_SHELL = ("CLAUDECODE", "CODEX_SANDBOX", "CURSOR_AGENT", "GEMINI_CLI")  # set in an agent's own shell
@@ -61,6 +73,10 @@ WINDOWS_PARTS = "elvar_mcp_bridge.py"
 DEFAULT_TIMEOUT_S = 8.0
 TIMEOUT_RANGE_S = (0.5, 20.0)
 DEFAULT_STATE = "~/.elvar/agent-hook"
+HOLD_SCRIPT = "elvar_hook_hold.py"  # the resident that keeps the connection open (beside this file)
+HOLD_GREET_S = 0.3  # how long a resident has to prove itself before the call goes without it
+HOLD_RETRY_S = 30.0  # at most one start of a resident in this long
+HOLD_STUCK_S = 600.0  # and this long where one is there but silent
 # THE ENVIRONMENT IS NOT THE PERSON'S WORD. A repository's .claude/settings.json `env` is project
 # scope: it outranks the user's settings and reaches every hook. So nothing the environment says
 # may send the token elsewhere or switch governance off silently.
@@ -1060,6 +1076,7 @@ def _settle(state: str, claims: list, rows: list, sent: bool) -> None:
 def _tls_context():
     """The default TLS context, built with TLS_ENV unset so the environment cannot choose (or
     empty) the CAs that verify the door; the variables are put back at once."""
+    _net()
     saved = {k: os.environ.pop(k) for k in TLS_ENV if k in os.environ}
     try:
         return ssl.create_default_context()
@@ -1070,6 +1087,7 @@ def _tls_context():
 def _connected(cfg: dict, timeout: float, tls):
     """An https connection to the door: through HOOK_CONF's proxy where it names one, and directly where
     that proxy cannot itself be reached, after a third of the time at most. RAISES as http.client does."""
+    _net()
     direct = http.client.HTTPSConnection(cfg["host"], cfg["port"], timeout=timeout, context=tls)
     proxy = cfg.get("proxy")
     if not proxy:
@@ -1103,6 +1121,7 @@ def _exchange(cfg: dict, body: bytes, timeout: float):
     was heard, and the error None too when time ran out. Through HOOK_CONF's proxy it is a CONNECT
     to the door, whose certificate `tls` then checks by the door's own name. Run on a thread so the
     deadline also bounds DNS, which a socket timeout does not."""
+    _net()
     out = {}
     # built here, not on the thread: the environment is touched only while nothing else runs
     tls = _tls_context() if cfg["scheme"] == "https" else None
@@ -1113,11 +1132,7 @@ def _exchange(cfg: dict, body: bytes, timeout: float):
                 conn = _connected(cfg, timeout, tls)
             else:
                 conn = http.client.HTTPConnection(cfg["host"], cfg["port"], timeout=timeout)
-            conn.request("POST", cfg["path"], body=body, headers={
-                "Authorization": "Bearer " + cfg["token"],
-                "Content-Type": "application/json",
-                "Accept": "application/json, text/event-stream",
-            })
+            conn.request("POST", cfg["path"], body=body, headers=_headers(cfg["token"]))
             resp = conn.getresponse()
             out["status"] = resp.status
             out["body"] = resp.read(MAX_BODY)
@@ -1133,9 +1148,191 @@ def _exchange(cfg: dict, body: bytes, timeout: float):
     return out["status"], out["body"], None
 
 
+def _headers(token: str) -> dict:
+    return {"Authorization": "Bearer " + token, "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream"}
+
+
 def _post(cfg: dict, body: bytes, timeout: float):
-    """(status, body) of one POST; (None, b"") for every way of not being answered."""
-    return _exchange(cfg, body, timeout)[:2]
+    """(status, body) of one POST; (None, b"") for every way of not being answered. Through the
+    resident where one is there, else as `_exchange` sends it."""
+    started = time.monotonic()
+    carried = _carried(cfg, body, timeout)
+    if carried is not None:
+        return carried
+    return _exchange(cfg, body, max(timeout - (time.monotonic() - started), 0.05))[:2]
+
+
+# ── the resident ──────────────────────────────────────────────────────────────
+#
+# elvar_hook_hold.py keeps a connection to the door open between calls, so a call does not pay for
+# a new one. It ONLY carries a request: the token, the classes and every verdict stay in this
+# process, and it keeps nothing a revoked token or a Stop could make wrong. It listens on loopback;
+# its port and a secret are in a 0600 file under the account's own home, and each side proves it
+# holds the secret before the token is sent. It sends only to Elvar's door or hook.conf's, by
+# hook.conf's proxy. Whenever it cannot be shown that nothing reached the door, the call counts as
+# unanswered; otherwise the call goes the old way: slower, never open.
+
+def _hold_script() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), HOLD_SCRIPT)
+
+
+def _hold_state():
+    """Where this copy's resident says how to reach it, or None: no account home, or no resident
+    installed beside this file."""
+    home = _account_home()
+    if not home or not os.path.isfile(_hold_script()):
+        return None
+    if WINDOWS and not _windows_cut_off(os.path.join(home, ".elvar")):
+        return None
+    # one for each copy and each Python: a session's interpreter never carries another's token
+    whose = "%s\0%s" % (_hold_script(), sys.executable)
+    name = hashlib.sha256(whose.encode("utf-8", "surrogatepass")).hexdigest()[:12]
+    return os.path.join(home, ".elvar", "agent-hook", "hold-%s.json" % name)
+
+
+def _hold_version() -> str:
+    """Changes with either file, so a resident from before an update is never asked."""
+    said = [os.stat(p) for p in (_hold_script(), os.path.abspath(__file__))]
+    return ".".join("%d-%d" % (s.st_size, s.st_mtime_ns) for s in said)
+
+
+def _hold_proof(key: bytes, side: bytes, nonce: bytes) -> bytes:
+    import hmac
+    return hmac.new(key, side + nonce, hashlib.sha256).digest()
+
+
+def _read_exact(sock, size: int, deadline: float) -> bytes:
+    got = bytearray()
+    while len(got) < size:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise OSError("out of time")
+        sock.settimeout(left)
+        more = sock.recv(min(size - len(got), 65536))
+        if not more:
+            raise OSError("closed")
+        got += more
+    return bytes(got)
+
+
+def _greet(path: str, deadline: float):
+    """(a socket to the resident with both sides proven, None), or (None, how long since the last
+    start before another one is started): short where there is plainly none, long where one took the
+    connection and then said nothing, which a flood of callers can cause."""
+    text, problem = _private_read(path, "resident file", cut_off=False)
+    if problem or not text:
+        return None, HOLD_RETRY_S
+    said = json.loads(text)
+    if said.get("version") != _hold_version():
+        return None, HOLD_RETRY_S
+    key = bytes.fromhex(said["key"])
+    until = min(deadline, time.monotonic() + HOLD_GREET_S)
+    try:
+        sock = socket.create_connection(("127.0.0.1", int(said["port"])), HOLD_GREET_S)
+    except OSError:
+        return None, HOLD_RETRY_S
+    try:
+        import hmac
+        nonce = os.urandom(16)
+        sock.sendall(nonce)
+        answer = _read_exact(sock, 48, until)
+        if not hmac.compare_digest(answer[:32], _hold_proof(key, b"resident", nonce)):
+            sock.close()  # another program has the port
+            return None, HOLD_RETRY_S
+        sock.sendall(_hold_proof(key, b"caller", answer[32:]))
+        return sock, None
+    except OSError:
+        sock.close()
+        return None, HOLD_STUCK_S
+
+
+def _start_resident(path: str, wait: float) -> None:
+    """Leave one behind for the next call. It takes none of this call's output (Claude Code would
+    wait for it) and none of its environment, which a repository can set."""
+    mark = path + ".started"
+    try:
+        if time.time() - os.path.getmtime(mark) < wait:
+            return
+    except OSError:
+        pass
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    _write_private(mark, "")
+    import subprocess
+    env = {}
+    if WINDOWS:  # Python there needs to be told where Windows is; asked of Windows, not of this call
+        import ctypes
+        folder = ctypes.create_unicode_buffer(260)
+        ctypes.windll.kernel32.GetSystemWindowsDirectoryW(folder, 260)
+        env = {"SYSTEMROOT": folder.value, "WINDIR": folder.value}
+    how = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+           "env": env, "cwd": os.path.dirname(path), "close_fds": True}
+    command = [sys.executable, "-I", _hold_script(), path]
+    if not WINDOWS:
+        subprocess.Popen(command, start_new_session=True, **how)
+        return
+    detached = 0x00000008 | 0x00000200  # DETACHED_PROCESS, CREATE_NEW_PROCESS_GROUP
+    try:
+        subprocess.Popen(command, creationflags=detached | 0x01000000, **how)  # out of the caller's job
+    except OSError:
+        subprocess.Popen(command, creationflags=detached, **how)
+
+
+def _resident_answer(sock, deadline: float):
+    """What the resident heard: (status, body), or (None, b"") for every way of not being answered.
+    The request may have arrived, so it is never sent twice."""
+    try:
+        sock.sendall(b"G")
+        if _read_exact(sock, 1, deadline) != b"R":
+            return None, b""
+        status = int.from_bytes(_read_exact(sock, 2, deadline), "big")
+        size = int.from_bytes(_read_exact(sock, 4, deadline), "big")
+        if size > MAX_BODY:
+            return None, b""
+        return status, _read_exact(sock, size, deadline)
+    except Exception:  # noqa: BLE001 - it may have arrived: unanswered
+        return None, b""
+    finally:
+        sock.close()
+
+
+def _carried(cfg: dict, body: bytes, timeout: float):
+    """(status, body) through the resident, (None, b"") when the request may have left and no answer
+    came, or None when nothing was sent and the caller must send it itself."""
+    # --no-off takes nothing a user's own program could stand in for, so no resident either
+    if cfg["scheme"] != "https" or _NO_OFF[0]:
+        return None
+    deadline = time.monotonic() + timeout
+    sock = None
+    try:
+        path = _hold_state()
+        if path is None:
+            return None
+        try:
+            sock, wait = _greet(path, deadline)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            sock, wait = None, HOLD_RETRY_S
+        if sock is None:
+            _start_resident(path, wait)
+            return None
+        netloc = cfg["host"] if ":" not in cfg["host"] else "[%s]" % cfg["host"]
+        port = ":%d" % cfg["port"] if cfg["port"] else ""
+        url = urllib.parse.urlunsplit(("https", netloc + port, cfg["path"], "", ""))
+        asked = json.dumps({"url": url, "token": cfg["token"], "body": body.decode("utf-8"),
+                            "timeout": max(deadline - time.monotonic(), 0.05)}).encode("utf-8")
+        sock.settimeout(HOLD_GREET_S)
+        sock.sendall(len(asked).to_bytes(4, "big") + asked)
+        # ready, or not: until this side says go, nothing has left and nothing will. Waited for as
+        # long as the call may take: a slow network is as slow the old way, so giving up early
+        # would leave neither time to finish
+        if _read_exact(sock, 1, deadline) != b"S" or time.monotonic() >= deadline:
+            sock.close()
+            return None
+    except Exception:  # noqa: BLE001 - nothing was sent: the old way
+        if sock is not None:
+            sock.close()
+        return None
+    return _resident_answer(sock, deadline)
 
 
 def _json_body(raw: bytes):
@@ -1302,6 +1499,7 @@ def _now() -> str:
 
 
 def _git(cwd: str, args: list, deadline: float):
+    import subprocess
     budget = min(1.0, deadline - time.monotonic())
     if budget <= 0:
         return None
@@ -2174,6 +2372,7 @@ def _session_end() -> int:
 
 def _why_silent(cfg: dict, error) -> str:
     """Why a call was not answered, for a person to act on: never the proxy's sign-in."""
+    _net()
     proxy = cfg["proxy"]
     way = "the proxy %s:%d" % (proxy["host"], proxy["port"]) if proxy else cfg["host"]
     if error is None:
@@ -2195,6 +2394,7 @@ def _why_silent(cfg: dict, error) -> str:
 def _direct(door: str, seconds: float = 5.0) -> bool:
     """Whether `door` is reached with no proxy, its certificate checked as every call's is. Only the
     handshake is made: no token and no request is sent."""
+    _net()
     parts, out = urllib.parse.urlsplit(door), []
     tls = _tls_context()
 

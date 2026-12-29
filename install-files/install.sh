@@ -12,7 +12,7 @@
 #      The console's Machines -> Register issues the token (it shows it once, with the line that
 #      says where to save it); provision_agent_token.py, beside this file, mints one by hand;
 #   2. copies elvar_agent_hook.py and elvar_agent_hook.py_run.py, which runs it, to
-#      ~/.elvar/bin/;
+#      ~/.elvar/bin/, with elvar_hook_hold.py, which keeps the hook's connection open between calls;
 #   3. writes to ~/.elvar/hook.conf (0600) what the hook will not take from its environment, since
 #      a repository's settings can set that: the door, when it is not Elvar's own, and the web
 #      proxy this shell (or, on a Mac, this computer's settings) names for the door, the one
@@ -238,6 +238,8 @@ PY
   mkdir "$STAGE/.elvar" "$STAGE/.elvar/bin"
   cp "$HOOK_SRC" "$STAGE/.elvar/bin/elvar_agent_hook.py"
   cp "$HERE/elvar_agent_hook.py_run.py" "$STAGE/.elvar/bin/elvar_agent_hook.py_run.py"
+  cp "$HERE/elvar_hook_hold.py" "$STAGE/.elvar/bin/elvar_hook_hold.py"
+  chmod 644 "$STAGE/.elvar/bin/elvar_hook_hold.py"
   chmod 644 "$STAGE/.elvar/bin/elvar_agent_hook.py" "$STAGE/.elvar/bin/elvar_agent_hook.py_run.py"
   # What it says of hook.conf goes to `said`, shown once that file is in place; `keep` is made
   # when it differs from the one there is.
@@ -338,12 +340,13 @@ PY
   rm -rf "$BIN/__pycache__"  # a reinstall trusts no compiled file that was there
   mv -f "$STAGE/.elvar/bin/elvar_agent_hook.py" "$BIN/elvar_agent_hook.py"
   mv -f "$STAGE/.elvar/bin/elvar_agent_hook.py_run.py" "$BIN/elvar_agent_hook.py_run.py"
+  mv -f "$STAGE/.elvar/bin/elvar_hook_hold.py" "$BIN/elvar_hook_hold.py"
 fi
 
 settings_edit
 
 if [ "$MODE" = uninstall ]; then
-  rm -f "$BIN/elvar_agent_hook.py" "$BIN/elvar_agent_hook.py_run.py"
+  rm -f "$BIN/elvar_agent_hook.py" "$BIN/elvar_agent_hook.py_run.py" "$BIN/elvar_hook_hold.py"
   rm -rf "$BIN/__pycache__"
   # Nothing here goes out through the proxy any more, and its sign-in is a password.
   python3 -I - "$HOOK_SRC" "$HOME/.elvar/hook.conf" <<'PY' || echo "install.sh: ~/.elvar/hook.conf was not changed"
