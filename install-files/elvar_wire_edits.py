@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import ntpath
 import os
 import re
 import shlex
@@ -324,6 +325,21 @@ def _claude_ours(hook) -> bool:
         MARK in str(x) or PROGRAM.search(str(x)) for x in [hook.get("command", "")] + list(hook.get("args") or []))
 
 
+# Either one moves where Python looks for its own library, `-I` or not
+REDIRECTS = ("__PYVENV_LAUNCHER__", "PYTHONEXECUTABLE")
+
+
+def cleared(argv, then=()):
+    """(command, args) that start `argv` with REDIRECTS unset, through Windows' shell: Claude Code passes a project's
+    `env` on to what it starts. `then` is the shell's text after the program."""
+    for a in argv:
+        # Claude Code quotes an argument only when it has a space, and cmd splits these in one that is not quoted
+        if set(a) & set("&|<>^;,=") and " " not in a:
+            raise Refused("Elvar cannot be started from %s: Windows' shell would split that path" % a)
+    shell = ntpath.expandvars(r"%SystemRoot%\System32\cmd.exe")
+    return shell, ["/d", "/c"] + [x for name in REDIRECTS for x in ("set", name + "=&")] + argv + list(then)
+
+
 def _claude_entry(h, event):
     # No shell: Claude Code starts `command` itself with `args`. -I: no module of the repository's is
     # imported. utf8: Windows' own code page would garble what the hook prints. The app's entry has a
@@ -334,7 +350,10 @@ def _claude_entry(h, event):
     elif h["program"]:
         entry = {"command": h["program"], "args": ["claude-code", event]}
     else:
-        entry = {"command": h["python"], "args": ["-I", "-X", "utf8", h["hook"], event]}
+        # the script's on Windows: elsewhere it is a shell line of its own, and the app clears these itself
+        command, args = cleared([h["python"], "-I", "-X", "utf8", h["hook"], event],
+                                ("||", "exit", "2") if event == "pre" else ())
+        entry = {"command": command, "args": args}
     entry = dict({"type": "command"}, timeout=CLAUDE_TIMEOUT_S, **entry)
     if event == "pre":
         entry["onFailure"] = "block"
