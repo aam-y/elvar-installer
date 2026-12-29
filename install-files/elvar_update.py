@@ -59,6 +59,9 @@ CTX, KEYS_CTX = "elvar-hook/1", "elvar-keys/1"
 # Lists are signed for 14 days, and a computer's clock may be a day behind. A constant here, so that a stolen everyday
 # key cannot sign one that holds a computer back for longer.
 MOST_AHEAD_S = 15 * 24 * 60 * 60
+# A key set is signed anew every week, for less than this, and its number goes up by little. So one that a thief signed
+# runs out by itself, and leaves numbers above it for the set that takes over.
+MOST_KEYS_AHEAD_S, MOST_STEP = 45 * 24 * 60 * 60, 100
 MAX_SIGNATURES, MAX_FILES = 8, 40
 MAX_LIST, MAX_BYTES = 64 * 1024, 8 * 1024 * 1024
 TIMEOUT_S = 30
@@ -239,8 +242,10 @@ def learn(text, root, now, followed):
         keys = _opened(answer.get("keys"), KEYS_CTX, [root], 1)
         if _number(keys["epoch"]) < followed["epoch"]:
             raise Refused(REPLACED)
-        if _number(keys["expires"]) <= now:
+        if not now < _number(keys["expires"]) <= now + MOST_KEYS_AHEAD_S:
             raise Refused(OUT_OF_DATE)
+        if keys["epoch"] - followed["epoch"] > MOST_STEP:
+            raise ValueError("a number too far ahead")
         if not (isinstance(keys["keys"], list) and isinstance(keys["withdrawn_hook"], list)):
             raise ValueError("not a list")
         points = [point(key) for key in keys["keys"]]
