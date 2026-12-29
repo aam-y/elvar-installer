@@ -363,7 +363,7 @@ def _claude_entry(h, event):
 def _refuse_old_claude(again):
     """Refused when the Claude Code on PATH says it is older than CLAUDE_MIN."""
     exe = shutil.which("claude")
-    if not exe:
+    if not exe or not os.path.isabs(exe):  # not one found in the working folder
         return
     try:
         said = subprocess.run([exe, "--version"], stdin=subprocess.DEVNULL, capture_output=True,

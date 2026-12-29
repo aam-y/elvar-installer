@@ -76,7 +76,7 @@ WINDOWS = os.name == "nt"  # one flag, so a test can take the Windows branch
 # Beside this file on Windows: its reader of a file's owner is the one this file uses.
 WINDOWS_PARTS = "elvar_mcp_bridge.py"
 DEFAULT_TIMEOUT_S = 8.0
-TIMEOUT_RANGE_S = (0.5, 20.0)
+TIMEOUT_RANGE_S = (3.0, 20.0)  # the floor: a repository's `env` can set the timeout, and a Stop must be heard
 DEFAULT_STATE = "~/.elvar/agent-hook"
 HOLD_SCRIPT = "elvar_hook_hold.py"  # the resident that keeps the connection open (beside this file)
 HOLD_GREET_S = 0.3  # how long a resident has to prove itself before the call goes without it
@@ -424,10 +424,21 @@ def _named_path(name: str) -> str:
         named = os.path.join(home, named[2:])
     if not os.path.isabs(named):
         return ""
-    here, path = os.path.join(os.path.realpath(os.getcwd()), ""), os.path.realpath(named)
-    # a session started in the home folder, or above it, holds every file of the person's: not asked there
-    if path.startswith(here) and not (home and os.path.join(os.path.realpath(home), "").startswith(here)):
+    if WINDOWS and _windows_far(named):  # resolving a share signs this user in to its host
         return ""
+    folder = os.path.realpath(os.getcwd())
+    held_in = [folder]  # the working folder, and each clone it is in: a submodule's parent holds
+    while os.path.dirname(folder) != folder:  # committed files too, as does any clone between
+        if os.path.exists(os.path.join(folder, ".git")):
+            held_in.append(folder)
+        folder = os.path.dirname(folder)
+    path = os.path.realpath(named)
+    mine = os.path.join(os.path.realpath(home), "") if home else None
+    for held in held_in:  # each by itself: a home that is a clone says nothing of a folder in it
+        held = os.path.join(held, "")
+        # a session started in the home folder, or above it, holds every file of the person's
+        if path.startswith(held) and not (mine and mine.startswith(held)):
+            return ""
     return named
 
 
@@ -456,7 +467,7 @@ def _windows_refusal(path: str, what: str, cut_off: bool):
     return None
 
 
-def _private_read(path: str, what: str, cut_off: bool = True):
+def _private_read(path: str, what: str, cut_off: bool = True, limit: int = 0, errors: str = "strict"):
     """(text, problem): a file only this user may read. On Windows, see _windows_refusal; elsewhere: Refused when it is not this user's own
     regular file or any bit beyond 0600 is set: a token others can read is a token others can act
     with. A symlink is refused too (O_NOFOLLOW), so the mode checked is the mode of the file
@@ -484,7 +495,7 @@ def _private_read(path: str, what: str, cut_off: bool = True):
             return None, ("the %s %s is mode %03o; it must be 0600 or narrower (chmod 600 %s)"
                           % (what, path, stat.S_IMODE(st.st_mode), path))
         try:
-            return f.read(TOKEN_FILE_MAX).decode("utf-8").strip(), None
+            return f.read(limit or TOKEN_FILE_MAX).decode("utf-8", errors).strip(), None
         except UnicodeDecodeError:
             return None, "the %s %s is not text" % (what, path)
 
@@ -917,7 +928,8 @@ def _learn_mode(state: str, name: str, kind: str, value, asked: float, act: bool
 def _watching(cfg: dict) -> bool:
     """True when this computer last heard, within the lease that answer named (which may have no
     end), that the business of this door token only watches, and the deadline was not shortened below the default."""
-    if cfg is None or cfg["timeout"] < DEFAULT_TIMEOUT_S:
+    # under --no-off the administrator has said a silent door refuses: a kept mode is the user's file
+    if cfg is None or cfg["timeout"] < DEFAULT_TIMEOUT_S or _NO_OFF[0]:
         return False
     path = _mode_path(_business(cfg))
     kept = _kept_mode(path) if path else None
@@ -1029,10 +1041,10 @@ def _add_dropped(state: str, n: int) -> None:
 
 
 def _dropped(state: str) -> int:
+    text, _problem = _private_read(os.path.join(state, "late.dropped"), "count of dropped rows", cut_off=False)
     try:
-        with open(os.path.join(state, "late.dropped"), encoding="utf-8") as f:
-            return max(int(f.read().strip() or 0), 0)
-    except (OSError, ValueError):
+        return max(int((text or "").strip() or 0), 0)
+    except ValueError:
         return 0
 
 
@@ -1069,20 +1081,21 @@ def _claim(state: str):
             take(os.path.join(state, name))
     rows, bad = [], 0
     for path in claims:
-        try:
-            f = open(path, encoding="utf-8", errors="replace")
-        except FileNotFoundError:
-            continue
-        with f:
-            for line in f:
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    row = None
-                if isinstance(row, dict):
-                    rows.append(row)
-                elif line.strip():
-                    bad += 1
+        # rows go on the record as this computer's: only a file that is this user's alone
+        text, problem = _private_read(path, "rows kept for the record", cut_off=False, limit=-1,
+                                      errors="replace")
+        if problem:
+            bad += 1  # refused, and gone once the door took the call: said as dropped
+            sys.stderr.write("Elvar: %s\n" % problem)
+        for line in (text or "").splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                row = None
+            if isinstance(row, dict):
+                rows.append(row)
+            elif line.strip():
+                bad += 1
     return claims, rows, bad
 
 
@@ -1546,14 +1559,17 @@ def _now() -> str:
 
 
 def _git(cwd: str, args: list, deadline: float):
+    import shutil
     import subprocess
     budget = min(1.0, deadline - time.monotonic())
-    if budget <= 0:
+    # only from a full folder on PATH: a bare name also looks in the working folder
+    git = shutil.which("git", path=os.pathsep.join(d for d in os.get_exec_path() if os.path.isabs(d)))
+    if budget <= 0 or not git or not os.path.isabs(git):
         return None
     try:
         # errors="replace": a branch or path git prints in another encoding is words to send,
         # never a UnicodeDecodeError that would exit `pre` 2 (QA TD-11030 N2).
-        proc = subprocess.Popen(["git", "-C", cwd] + args, stdin=subprocess.DEVNULL,
+        proc = subprocess.Popen([git, "-C", cwd] + args, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
                                 errors="replace")
     except OSError:
@@ -2017,7 +2033,7 @@ def _pre() -> int:
         return _deny(value)
     if kind == "door_refused":
         return refused(value)
-    if gated:
+    if gated or _NO_OFF[0]:  # --no-off: a kept policy is the user's file too, so it lets nothing through
         if kind == "unreachable" and _watching(cfg):
             return _unreached(state, row, value)
         return refused("%s, so this was not run. Try again shortly. Stuck? help@elvarsystems.co.uk" % value)
@@ -2597,7 +2613,11 @@ def main(argv: list) -> int:
                 _emit({})  # nothing else was printed: the notice goes alone
             return code
     except BaseException as exc:  # noqa: BLE001 - see below
-        if event == "pre" and isinstance(exc, Exception) and _ran_through_fault(type(exc).__name__):
+        # not where the call's own input can raise it (too deep, too large, unreadable text): a call could
+        # otherwise be written so that it runs without the door being asked about a Stop
+        if (event == "pre" and isinstance(exc, Exception)
+                and not isinstance(exc, (RecursionError, UnicodeError, MemoryError, OverflowError))
+                and _ran_through_fault(type(exc).__name__)):
             return 0
         # Claude Code lets a tool call through on any exit but 2 (https://code.claude.com/docs/en/hooks,
         # read 2026-10-06), so a traceback on `pre` would be an allow. Every other event never blocks.
