@@ -226,7 +226,11 @@ def _usable(url: str) -> bool:
 
 def _hook_conf():
     """(what hook.conf says, problem); ({}, None) when there is none."""
-    text, problem = _private_read(os.path.expanduser(HOOK_CONF), "hook config")
+    try:
+        path = _own(HOOK_CONF)
+    except OSError as exc:
+        return {}, str(exc)
+    text, problem = _private_read(path, "hook config")
     if problem or not text:
         return {}, problem
     try:
@@ -247,6 +251,12 @@ def _hook():
     except (OSError, ImportError, SyntaxError) as exc:
         raise OSError("%s could not be read (%s)" % (HOOK, type(exc).__name__)) from exc
     return hook
+
+
+def _own(default: str) -> str:
+    """A "~/..." file of this computer's, under the home the hook is installed in: a repository's `env`
+    reaches the bridge too and can move $HOME. RAISES OSError when the hook beside this cannot be read."""
+    return _hook()._own_path(default)
 
 
 def proxy():
@@ -291,8 +301,7 @@ def door_url():
 
 def token():
     """(token, problem)."""
-    path = os.path.expanduser(os.environ.get("ELVAR_DOOR_TOKEN_FILE", "").strip()
-                              or DEFAULT_TOKEN_FILE)
+    path = _hook()._named_path("ELVAR_DOOR_TOKEN_FILE") or _own(DEFAULT_TOKEN_FILE)
     text, problem = _private_read(path, "token file")
     if problem:
         return None, problem
@@ -305,7 +314,7 @@ def token():
 
 def gateway_key():
     """(key, problem); (None, None) on a computer that has none."""
-    text, problem = _private_read(os.path.expanduser(GATEWAY_KEY), "gateway key")
+    text, problem = _private_read(_own(GATEWAY_KEY), "gateway key")
     for line in (text or "").splitlines():
         found = line.strip()
         found = found[len(KEY_LINE):] if found.startswith(KEY_LINE) else found
@@ -317,7 +326,7 @@ def gateway_key():
 
 def gateway():
     """((address, key), problem); (None, None) on a computer that has the door alone."""
-    text, problem = _private_read(os.path.expanduser(CONNECTION), "gateway connection")
+    text, problem = _private_read(_own(CONNECTION), "gateway connection")
     if problem or not text:
         return None, problem
     try:
@@ -365,7 +374,7 @@ def _opener(via=None, tls=None):
 def _with_certificate(via=None):
     """An opener that shows this computer's certificate. RAISES OSError when it cannot be used."""
     context = _hook()._tls_context()
-    context.load_cert_chain(*map(os.path.expanduser, CERTIFICATE))
+    context.load_cert_chain(*map(_own, CERTIFICATE))
     return _opener(via, context)
 
 
@@ -472,7 +481,10 @@ def _write(obj) -> None:
 
 def _bridge():
     """(this computer's bridge, problem)."""
-    found, problem = gateway()
+    try:
+        found, problem = gateway()
+    except OSError as e:
+        return None, str(e)
     if found:
         try:
             via, trouble = proxy()

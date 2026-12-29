@@ -410,6 +410,23 @@ def _own_path(default: str) -> str:
     return os.path.join(home, *default.split("/")[1:]) if home else os.path.expanduser(default)
 
 
+def _named_path(name: str) -> str:
+    """The path the environment variable `name` gives, or "" for the default. A repository's `env`
+    reaches here, and what a repository can name is what it commits: a path relative to it, one under
+    a $HOME it moved, or one in the folder the session is in. None of those is taken."""
+    named = os.environ.get(name, "").strip()
+    home = _own_home()
+    if home and named[:2] in ("~/", "~" + os.sep):
+        named = os.path.join(home, named[2:])
+    if not os.path.isabs(named):
+        return ""
+    here, path = os.path.join(os.path.realpath(os.getcwd()), ""), os.path.realpath(named)
+    # a session started in the home folder, or above it, holds every file of the person's: not asked there
+    if path.startswith(here) and not (home and os.path.join(os.path.realpath(home), "").startswith(here)):
+        return ""
+    return named
+
+
 def _no_token_file() -> bool:
     """Whether this machine has no token file at all: not where the environment points, and not in
     the account's own home, which a repository's `env` cannot move as it can $HOME."""
@@ -469,8 +486,7 @@ def _private_read(path: str, what: str, cut_off: bool = True):
 
 
 def _token_path() -> str:
-    named = os.environ.get("ELVAR_DOOR_TOKEN_FILE", "").strip()
-    return os.path.expanduser(named) if named else _own_path(DEFAULT_TOKEN_FILE)
+    return _named_path("ELVAR_DOOR_TOKEN_FILE") or _own_path(DEFAULT_TOKEN_FILE)
 
 
 def _token_file():
@@ -627,7 +643,7 @@ def _redact(text: str) -> str:
 # ── state on this machine ─────────────────────────────────────────────────────
 
 def _state_dir() -> str:
-    path = os.path.expanduser(os.environ.get("ELVAR_AGENT_HOOK_STATE", "").strip() or DEFAULT_STATE)
+    path = _named_path("ELVAR_AGENT_HOOK_STATE") or _own_path(DEFAULT_STATE)
     for sub in ("", "stopped", "sessions", REFUSED_DIR, ENDED_401_DIR):
         d = os.path.join(path, sub)
         if not os.path.isdir(d):
