@@ -364,6 +364,7 @@ def check_hook(home: Path, env: dict, door: Fake):
           "the hook asked the door about the call and obeyed its answer", out)
     check_held(argv, env, event, door)
     if WINDOWS:
+        check_entry_environment(home, argv, env, event)
         # this user's own file, as a clone's are, with its folder's permissions, as a clone's have
         planted = home / "planted-token"
         planted.write_text(TOKEN, encoding="utf-8")
@@ -384,6 +385,20 @@ def check_hook(home: Path, env: dict, door: Fake):
         check("is not on a drive of this computer" in p.stdout + p.stderr
               and ('"deny"' in p.stdout or p.returncode == 2) and len(door.calls) == asked,
               "a token file on the network is refused, and so is the call", p.stdout + p.stderr)
+
+
+def check_entry_environment(home: Path, argv: list, env: dict, event: str):
+    """The wired entry starts Python with these two unset, whatever the session it starts from holds."""
+    names = ["__PYVENV_LAUNCHER__", "PYTHONEXECUTABLE"]
+    held = {**env, **dict.fromkeys(names, sys.executable)}
+    at = next(i for i, a in enumerate(argv) if a.endswith("elvar_agent_hook.py"))
+    python = argv.index("-I") - 1  # what stands before the interpreter is how the entry starts it
+    show = home / "show env.py"
+    show.write_text("import os, sys; print([os.getenv(n) for n in sys.argv[1:]])", encoding="utf-8")
+    seen = run([*argv[:python + 1], "-I", str(show), *names], held, "the entry's start runs a script")
+    show.unlink()
+    check(at > python and seen.strip() == "[None, None]", "the wired hook entry starts Python with both unset", seen)
+    run(argv, held, "the wired hook entry answers with both set in the session", event)
 
 
 def check_held(argv: list, env: dict, event: str, door: Fake):

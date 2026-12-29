@@ -40,10 +40,8 @@ import re
 import socket
 import stat
 import sys
-import threading
 import time
 import urllib.parse
-import uuid
 
 # The hook's own start, for the time each `pre` took (_record_time): the CPU the interpreter spent
 # before this line (its start, the imports, this file's compile) and the wall clock from here.
@@ -57,9 +55,16 @@ def _net() -> None:
     import ssl
 
 
+def _threads() -> None:
+    """Threads, loaded like the network's modules: a call needs them only to send by itself, or while a
+    business watches."""
+    global threading
+    import threading
+
+
 def __getattr__(name: str):
-    if name in ("http", "ssl"):
-        _net()
+    if name in ("http", "ssl", "threading"):
+        _threads() if name == "threading" else _net()
         return globals()[name]
     raise AttributeError(name)
 
@@ -632,7 +637,7 @@ def _state_dir() -> str:
 
 
 def _write_private(path: str, data: str) -> None:
-    tmp = "%s.%s.tmp" % (path, uuid.uuid4().hex)
+    tmp = "%s.%s.tmp" % (path, os.urandom(16).hex())
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(data)
@@ -930,6 +935,7 @@ def _cutoff(state: str, row: dict) -> threading.Timer:
         sys.stderr.flush()
         os._exit(0)
 
+    _threads()
     timer = threading.Timer(WATCH_CUTOFF_S, cut)
     timer.daemon = True
     timer.start()
@@ -1022,7 +1028,7 @@ def _claim(state: str):
     Returns (claim paths, rows, unreadable line count). A claim that vanished before it was
     opened was taken by another hook: it is not ours, and that is no error."""
     stamp = time.time_ns()
-    base = os.path.join(state, "%s%d.%d.%s" % (CLAIM_PREFIX, stamp, os.getpid(), uuid.uuid4().hex))
+    base = os.path.join(state, "%s%d.%d.%s" % (CLAIM_PREFIX, stamp, os.getpid(), os.urandom(16).hex()))
     claims = []
 
     def take(src: str) -> None:
@@ -1140,6 +1146,7 @@ def _exchange(cfg: dict, body: bytes, timeout: float):
         except Exception as exc:  # noqa: BLE001 - every transport failure is "unreachable"
             out["error"] = exc
 
+    _threads()
     t = threading.Thread(target=run, daemon=True)
     t.start()
     t.join(timeout)
@@ -2425,6 +2432,7 @@ def _direct(door: str, seconds: float = 5.0) -> bool:
         except Exception:  # noqa: BLE001, S110 - any failure is "not without a proxy"
             pass
 
+    _threads()
     t = threading.Thread(target=run, daemon=True)
     t.start()
     t.join(seconds)
