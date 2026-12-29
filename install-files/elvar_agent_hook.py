@@ -1177,6 +1177,24 @@ def _hold_script() -> str:
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), HOLD_SCRIPT)
 
 
+def _own_python() -> str:
+    """The program this process is running, asked of the system: the environment can set what
+    Python says (__PYVENV_LAUNCHER__, PYTHONEXECUTABLE), -I or not. Raises where it cannot tell."""
+    if WINDOWS:
+        import ctypes
+        buffer = ctypes.create_unicode_buffer(32768)
+        if not ctypes.windll.kernel32.GetModuleFileNameW(None, buffer, len(buffer)):
+            raise OSError("no program path")
+        return buffer.value
+    if sys.platform == "darwin":
+        import ctypes
+        raw, size = ctypes.create_string_buffer(4096), ctypes.c_uint32(4096)
+        if ctypes.CDLL(None)._NSGetExecutablePath(raw, ctypes.byref(size)):
+            raise OSError("no program path")
+        return os.fsdecode(raw.value)
+    return os.readlink("/proc/self/exe")
+
+
 def _hold_state():
     """Where this copy's resident says how to reach it, or None: no account home, or no resident
     installed beside this file."""
@@ -1267,7 +1285,7 @@ def _start_resident(path: str, wait: float) -> None:
         env = {"SYSTEMROOT": folder.value, "WINDIR": folder.value}
     how = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
            "env": env, "cwd": os.path.dirname(path), "close_fds": True}
-    command = [sys.executable, "-I", _hold_script(), path]
+    command = [_own_python(), "-I", _hold_script(), path]
     if not WINDOWS:
         subprocess.Popen(command, start_new_session=True, **how)
         return

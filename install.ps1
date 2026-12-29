@@ -47,7 +47,7 @@ param(
 # elvar-manifest: begin (written by mantle/hook/build_installer.py; never edit by hand)
 $ElvarManifest = @'
 3c22542e2fac2e442ac96f2a16a141b48b4b2fe82cf2bc9995a4b22bfd783a33  elvar.ps1
-87f58a6e118112cc986caaeaa74972fb663016b204429c67ecad08f0a721ffa5  elvar_agent_hook.py
+9964f4f8b04e19f6fcf69b7918b9d99bc913d243e92b43cbff6baa8a5f76830e  elvar_agent_hook.py
 f9d515f4187ba175fcce2a1dc84b4472a6fd15ba6d2ff4049c1084cb11fa5267  elvar_agent_hook.py_run.py
 c28db943fe03729dc48d8465a7a7f2ba1ebbabeb32a0af70d1575010c0b2feec  elvar_hook_hold.py
 f6ecbe8f5d4e22f0d2cac8bdc1521a082d07f1738d104acedbc8814ea1c67159  elvar_wire.py
