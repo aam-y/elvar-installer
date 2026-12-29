@@ -288,7 +288,11 @@ TARGET_FIELD = {
     "Read": "file_path", "Write": "file_path", "Edit": "file_path", "MultiEdit": "file_path",
     "NotebookEdit": "notebook_path", "Bash": "command", "WebFetch": "url", "WebSearch": "query",
     "Grep": "pattern", "Glob": "pattern",
+    # the other tools that run a shell command: Claude Code's two, and Cursor's shell
+    "PowerShell": "command", "Monitor": "command", "Shell": "command",
 }
+# The inputs, spelled without case, _ or -, by which a tool not named above hands over a command.
+COMMAND_FIELDS = ("command", "commands", "cmd", "cmdline", "commandline", "shellcommand")
 # A shell call's fields that say nothing about what runs: the model words them anew on a retry.
 SAID_NOT_DONE = ("description", "timeout")
 
@@ -1508,7 +1512,9 @@ def _compile(policy, now: _dt.datetime):
             return None
     except (KeyError, TypeError, ValueError, AttributeError, re.error):
         return None
-    return {"classes": classes, "unmatched": policy["unmatched"], "gated": gated}
+    takes = policy.get("takes")
+    return {"classes": classes, "unmatched": policy["unmatched"], "gated": gated,
+            "takes": takes if isinstance(takes, list) else []}
 
 
 def _classify(compiled: dict, tool: str, tool_input: dict):
@@ -1636,11 +1642,14 @@ _VALUE = r"""("[^"]*(?:"|\Z)|'[^']*(?:'|\Z)|[^\s"'&;|<>()]+)"""
 _NAME = (r"(?:pass(?:word|wd|phrase)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key"
          r"|secret[_-]?key|credentials?|auth[_-]?key|signature|sig|(?<=[?&])(?:key|code)"
          r"|[a-z0-9]{1,30}(?:password|passwd|passphrase|secret|token|apikey))")
+# one dash or two, and the longer ones PowerShell takes for a dash; then a space, or a line carried on
+_FLAG = r"(?:--?|[\u2013\u2014\u2015])"
+_GAP = r"\s{1,3}(?:[`\\]\r?\n\s{0,40})?"
 MASK_NAMED = re.compile(
-    # NAME=value, "name": "value", ?name=value, --name=value, --name value
+    # NAME=value, "name": "value", ?name=value, --name=value, --name value, and PowerShell's -Name value
     r"(?i)((?<![A-Za-z0-9])(?:[A-Za-z0-9]{1,40}[_-]){0,6}" + _NAME + r"[\"']?(?:\s{0,3}[=:]\s{0,3}))"
     + _VALUE
-    + r"|((?<!\S)--(?:[a-z0-9]{1,40}-){0,6}" + _NAME + r"\s{1,3})(?!-)" + _VALUE
+    + r"|((?<!\S)" + _FLAG + r"(?:[a-z0-9]{1,40}-){0,6}(?:" + _NAME + r"|[a-z]{0,30}(?:account|storage|shared|access|secret|primary|secondary|subscription|master)key)" + _GAP + r")(?!-)" + _VALUE
     # an Authorization value, with or without its scheme
     + r"|(\bauthorization[\"']?\s{0,3}[=:]\s{0,3}[\"']?(?:(?:bearer|basic|token)\s{1,3})?)([^\s\"']+)"
     + r"|(\b(?:bearer|basic)\s{1,3})([A-Za-z0-9._~+/=-]{8,})")
@@ -1658,9 +1667,17 @@ MASK_LOGIN = re.compile(r"(\b[A-Za-z][A-Za-z0-9+.-]{0,30}://[^\s/:@\"']{0,200}:)
                         # curl's -b is a cookie when it holds "=", and otherwise a file's name
                         + r"|(\bcurl\b[^|;&\n]{0,200}?\s(?:-b\s{0,3}|--cookie(?:\s{1,3}|=)))"
                         + r"(?=[\"']?[^\s\"']*=)" + _VALUE)
+# PowerShell's own ways to write a secret down: made a SecureString, a sign-in, an environment variable, a named value
+MASK_POWERSHELL = re.compile(
+    r"(?i)(\bconvertto-securestring(?:[\s:]{1,3}-[afs][a-z]{0,20}){0,4}" + _GAP.replace(r"\s{1,3}", r"[\s:]{1,3}", 1) + r")(?![-|])" + _VALUE
+    + r"|()(\"[^\"]*\"|'[^']*')(?=\s{0,3}\|\s{0,3}convertto-securestring\b)"
+    + r"|(\bnetworkcredential(?:\]::new)?[\s(]{1,4}[^,()]{0,200},\s{0,3})" + _VALUE
+    + r"|((?:\bsetenvironmentvariable\s{0,3}\(\s{0,3}|\bsetx(?:\.exe)?\s{1,3}|(?<![${])\benv:|" + _FLAG + r"name[\s:]{1,3})[\"']?"
+    + r"(?:[a-z0-9]{1,40}[_-]){0,6}" + _NAME + r"[\"']?(?:\s{0,3},\s{0,3}|\s{1,3})(?:-value[\s:]{1,3})?)(?!-)" + _VALUE)
 MASK_RUN = re.compile(r"[A-Za-z0-9+/_-]{24,}={0,2}")
 # A value that is only a reference holds no secret, and a person should see it.
-MASK_REFERENCE = re.compile(r"[\"']?(?:\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}"
+MASK_REFERENCE = re.compile(r"[\"']?(?:\$(?:(?i:env|global|script|local|using):)?[A-Za-z_][A-Za-z0-9_]*"
+                            r"|\$\{(?:(?i:env):)?[A-Za-z_][A-Za-z0-9_]*\}"
                             r"|\$|\[hidden\])[\"']?")
 MASK_PLAIN = re.compile(r"[\"']?[A-Za-z0-9._~+/=@%:,!*#^?-]*[\"']?")
 
@@ -1688,7 +1705,7 @@ def mask_target(text: str, *, path: bool = False) -> tuple[str, bool]:
                            if m.group(i) is not None)
         if MASK_REFERENCE.fullmatch(value):
             return m.group(0)
-        if not MASK_PLAIN.fullmatch(value):
+        if not MASK_PLAIN.fullmatch(value) or "\n" in lead:     # after a line's end it may be the next command
             whole[0] = False
         quote = value[0] if value[0] in "\"'" else ""
         return lead + quote + HIDDEN + (quote if len(value) > 1 and value.endswith(quote) else "")
@@ -1699,6 +1716,7 @@ def mask_target(text: str, *, path: bool = False) -> tuple[str, bool]:
 
     text = MASK_PEM.sub(unnamed, text)
     text = MASK_LOGIN.sub(named, text)
+    text = MASK_POWERSHELL.sub(named, text)
     text = MASK_NAMED.sub(named, text)
     text = MASK_SHAPES.sub(HIDDEN, text)
     text = MASK_RUN.sub(lambda m: unnamed(m) if _encoded_secret(m.group(0)) else m.group(0), text)
@@ -1711,7 +1729,16 @@ def mask_target(text: str, *, path: bool = False) -> tuple[str, bool]:
 
 def _target_field(tool: str, tool_input: dict) -> str:
     value = tool_input.get(TARGET_FIELD.get(tool, ""), tool)
+    if tool == "Monitor" and "command" not in tool_input and isinstance(tool_input.get("ws"), dict):
+        value = tool_input["ws"].get("url")  # it listens to an address in place of running a command
     return value if isinstance(value, str) else tool
+
+
+def _runs_command(tool: str, tool_input: dict) -> bool:
+    """Whether a tool that TARGET_FIELD does not name is handed a command. The door is told that it is, not what it says."""
+    return tool not in TARGET_FIELD and any(
+        value and isinstance(value, (str, list)) and re.sub(r"[_-]", "", str(name)).lower() in COMMAND_FIELDS
+        for name, value in tool_input.items())
 
 
 def _masked(tool: str, tool_input: dict) -> tuple[str, bool]:
@@ -1959,7 +1986,8 @@ def _pre() -> int:
         # what the open left of one deadline; all of `pre` still ends by the top of the range.
         deadline = min(time.monotonic() + cfg["timeout"], started + TIMEOUT_RANGE_S[1])
     row["act_class"], gated = _classify(policy, tool, tool_input)
-    kind, value = _act(cfg, state, row, deadline)
+    said = {"runs_command": True} if "runs_command" in policy["takes"] and _runs_command(tool, tool_input) else {}
+    kind, value = _act(cfg, state, dict(row, **said), deadline)
     answered()
     if kind == "ok":
         # Governed V1's `verdict` is obeyed; a door that predates it answers `decision` alone,
