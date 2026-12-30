@@ -415,8 +415,9 @@ def _claude_add(hooks, env, h, had_skill):
         if "ToolUse" in claude_event:
             group = dict({"matcher": "*"}, **group)
         hooks.setdefault(claude_event, []).append(group)
-    # where the version cannot be asked (an app or an updater with no `claude` on PATH), what was wired stays
-    if version >= CLAUDE_SKILL_MIN if version else had_skill:
+    # Only the `claude` on PATH may take out what was wired: a copy found elsewhere (an app or an updater
+    # has a short PATH) may be an old leftover, so it only adds.
+    if (version and version >= CLAUDE_SKILL_MIN) or (had_skill and not (version and shutil.which("claude"))):
         hooks.setdefault(CLAUDE_SKILL_EVENT, []).append(
             {"matcher": "Bash|PowerShell", "hooks": [_claude_entry(h, "pre")]})
     env["ELVAR_AGENT_HOOK_SOURCE"] = "user"
