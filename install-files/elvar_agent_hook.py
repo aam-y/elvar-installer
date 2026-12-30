@@ -2417,7 +2417,26 @@ def _governed_off(event: str) -> bool:
     return True
 
 
+def _update_waiting() -> None:
+    """What the update timer cannot say, having no window: with `elvar updates ask` that a newer version waits, and,
+    unless updates are off, that they have failed for days. update.json is this user's to write, so nothing but a
+    version's own form or a date is said from it."""
+    try:
+        with open(os.path.join(_own_home(), ".elvar", "update.json"), encoding="utf-8") as f:
+            said = json.load(f)
+        how, found, failing = said.get("auto"), said.get("found"), said.get("failing")
+        if (how == "ask" and found != said.get("version") and isinstance(found, str)
+                and re.fullmatch(r"[0-9]{1,6}(\.[0-9]{1,6}){2}", found)):
+            _NOTICE.append("Elvar: version %s is available. To update, run: elvar update" % found)
+        if how != "off" and isinstance(failing, int) and time.time() - failing > 3 * 24 * 60 * 60:
+            _NOTICE.append("Elvar: updates on this computer have failed since %s. To see why, run: elvar update"
+                           % time.strftime("%d %b %Y", time.localtime(failing)))
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+        pass
+
+
 def _session_start() -> int:
+    _update_waiting()
     payload = _read_event()
     key = _session_key(payload)
     state = _state_dir()

@@ -3,6 +3,7 @@
 #
 #     elvar connect [--org <slug>] [--name <name>] [--replace] [--no-browser]
 #     elvar wire [--dry-run] | elvar status | elvar update [--check] | elvar uninstall [--dry-run] [--remove-backups]
+#     elvar updates [on|ask|off]
 #
 # The hosted installer (get.sh, served as https://get.elvarsystems.co.uk) puts this file in
 # ~/.elvar/bin and its parts in ~/.elvar/lib/elvar, each checked against a pinned SHA-256:
@@ -22,6 +23,8 @@
 #   status     the same summary, and the version; nothing is written.
 #   update     the newest version Elvar signed, in place of this one, or nothing changed
 #              (elvar_update.py). --check only says whether there is one.
+#   updates    whether that happens by itself, from a timer of this account: on (the default),
+#              ask (you are told, and run update) or off. With no word, says which.
 #   uninstall  the hook and every Elvar MCP entry out (configs restored from their backups when
 #              untouched since), then this CLI. The token file is kept; delete it by hand, and
 #              retire the machine on the console's Machines page. The config backups are kept
@@ -39,6 +42,7 @@ main() {
   TOKEN_FILE="${ELVAR_DOOR_TOKEN_FILE:-$HOME/.elvar/agent-token}"
   cmd="${1:-help}"
   [ $# -gt 0 ] && shift
+  [ "$cmd" != setup ] || own_python "$@"
   case "$cmd" in
     connect) need_python; do_connect "$@" ;;
     setup) need_python; do_setup "$@" ;;
@@ -46,12 +50,26 @@ main() {
     status) need_python; python3 -I "$LIB/elvar_wire.py" status
             python3 -I "$LIB/elvar_update.py" status ;;
     update) need_python; python3 -I "$LIB/elvar_update.py" update "$@" ;;
+    updates) need_python; python3 -I "$LIB/elvar_update.py" updates "$@" ;;
     uninstall) need_python; do_uninstall "$@" ;;
     version|--version) echo "elvar $VERSION ($LIB)" ;;
-    help|-h|--help) sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//' ;;
-    *) echo "elvar: unknown command: $cmd" >&2; sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//' >&2
+    help|-h|--help) sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *) echo "elvar: unknown command: $cmd" >&2; sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//' >&2
        exit 64 ;;
   esac
+}
+
+# `setup --python <path>`: what an update the timer started passes, having not the person's PATH. That interpreter then
+# stands for `python3` here and in install.sh. Every later version must keep it.
+own_python() {
+  prev=""
+  for a in "$@"; do
+    if [ "$prev" = --python ]; then
+      ELVAR_PYTHON="$a"; export ELVAR_PYTHON
+      python3() { "$ELVAR_PYTHON" "$@"; }
+    fi
+    prev="$a"
+  done
 }
 
 need_python() {
@@ -95,7 +113,8 @@ token_as_it_is() {
 
 hook_install() {
   echo "  The Claude Code hook"
-  if out="$(sh "$LIB/install.sh" --url "$1" --check 2>&1 </dev/null)"; then rc=0; else rc=$?; fi
+  # ELVAR_KEEP_PYTHON: on a refresh, the hook's entries go on naming the interpreter they name, while it runs
+  if out="$(ELVAR_KEEP_PYTHON="${refresh:-}" sh "$LIB/install.sh" --url "$1" --check 2>&1 </dev/null)"; then rc=0; else rc=$?; fi
   printf '%s\n' "$out" | sed -e 's/^install\.sh: //' -e 's/^/    /'
   return "$rc"
 }
@@ -183,7 +202,7 @@ do_uninstall() {
   done
   if [ "$dry" -eq 1 ]; then
     python3 -I "$LIB/elvar_wire.py" unwire --dry-run $rb
-    echo "  Would also remove: the Claude Code hook, ~/.elvar/bin/elvar and ~/.elvar/lib/elvar."
+    echo "  Would also remove: the Claude Code hook, ~/.elvar/bin/elvar, ~/.elvar/lib/elvar and the update timer."
     echo "  The token file would be kept."
     echo
     return 0

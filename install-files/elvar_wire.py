@@ -447,6 +447,14 @@ def _whose(t):
         return False, False
 
 
+def _named_python(t):
+    try:
+        with open(t.path or "", "rb") as f:
+            return edits.interpreter(f.read())
+    except OSError:
+        return ""
+
+
 def _token_files(c):
     """{the token file that the script's entries name, "" for the usual one: the tools whose entries do}."""
     out = {}
@@ -541,9 +549,10 @@ def run(c: Ctx, mode: str):
     """Does `mode`, prints the summary, and returns what it could not do, by tool."""
     state, why, asked = _load_state(c), {}, mode
     rows, missing = [], []
-    every = tools(c)
+    every, own = tools(c), c.python
     for t in every:
         mode = "status" if c.refresh and _whose(t) != (True, False) else asked
+        c.python = _named_python(t) or own if c.refresh else own
         if c.only not in (None, t.id, t.part_of) or (t.company and mode == "wire" and not c.gateway):
             continue
         if t.company and mode == "wire" and not c.dry and not any(_found(c, w) for w in every if w.id == t.part_of):
@@ -687,6 +696,20 @@ def _parser():
     return ap
 
 
+def _timer():
+    """elvar_timer.py's `sync`, where that file is beside this one."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "elvar_timer.py")
+    if not os.path.isfile(path):
+        return
+    try:
+        spec = importlib.util.spec_from_file_location("elvar_timer", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.sync()
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - the tools are wired: a timer that failed must not undo that
+        print("  Note       no update timer (%s). To update: elvar update" % type(e).__name__)
+
+
 def main(argv=None) -> int:
     ap = _parser()
     a = ap.parse_args(argv)
@@ -705,6 +728,9 @@ def main(argv=None) -> int:
     with contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext():
         why = run(c, a.mode)
         leaving = _forget_backups(c) if a.leaving else {}
+        # the script's update timer goes with its entries; the desktop app (--program) keeps itself up to date
+        if not (a.dry_run or a.program) and a.mode in ("wire", "unwire"):
+            _timer()
     if a.json:
         print(json.dumps(dict(leaving, tools=report(c, why))))
     return 0

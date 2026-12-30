@@ -2,6 +2,8 @@
 """elvar_update: bring what the installer put on this computer up to date, and nothing Elvar did not sign.
 
     elvar update [--check]      python3 -I elvar_update.py update [--check] [--shell <PowerShell>]
+    elvar updates [on|ask|off]  python3 -I elvar_update.py updates [on|ask|off]
+    the computer's own timer    python3 -I elvar_update.py auto
     elvar status                its line on the version: python3 -I elvar_update.py status
     the installer, before it writes anything    python3 -I -B elvar_update.py install: 5 when this version was withdrawn
 
@@ -22,7 +24,11 @@ CLI brings the agent tools up to date (`elvar setup --refresh`, which every late
 what was here is put back; what a run that was killed left undone, the next one does. One runs at a time. ~/.elvar/update.json
 keeps the number and the addresses of the highest key set followed, and what the last look found.
 
-Nothing runs this by itself. Exit codes: 0 done, or nothing newer; 1 refused or failed, nothing changed; 3 updates are not
+Where the script is wired and there is a root key, elvar_timer.py gives this account a timer that runs `auto` every six
+hours: what the person chose with `elvar updates` decides whether it updates (on, the default), only looks (ask; `elvar status` and
+the next session say a version is waiting) or does nothing (off). It writes what it did to ~/.elvar/update.log.
+
+Exit codes: 0 done, or nothing newer; 1 refused or failed, nothing changed; 3 updates are not
 on yet; 5, from `install` alone, this version was withdrawn. Stdlib only, Python 3.9 or later.
 """
 from __future__ import annotations
@@ -56,6 +62,8 @@ HOLD = "elvar_hook_hold.py"  # keeps HOOK's connection open between calls
 # Beside LIB, so that each is moved in one step: what is being fetched, and what was here until an update has ended.
 NEXT, OLD = LIB + ".next", LIB + ".old"
 CTX, KEYS_CTX = "elvar-hook/1", "elvar-keys/1"
+# set by the timer's own run (elvar_timer.py), which has no window: what it starts writes where it writes, and opens none
+UNATTENDED = False
 # Lists are signed for 14 days, and a computer's clock may be a day behind. A constant here, so that a stolen everyday
 # key cannot sign one that holds a computer back for longer.
 MOST_AHEAD_S = 15 * 24 * 60 * 60
@@ -513,9 +521,16 @@ def setup(shell, quiet=False):
     cli = _home("bin", CLI)
     argv = [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", cli, "setup", "-Refresh"] if WINDOWS else \
         ["sh", cli, "setup", "--refresh"]
+    if UNATTENDED:  # a timer has not the person's PATH: its own interpreter, never whatever `python3` is there
+        python = os.path.join(os.path.dirname(sys.executable), "python.exe") if WINDOWS else sys.executable
+        argv += ["-Python" if WINDOWS else "--python", python]
     sys.stdout.flush()
-    return subprocess.run(argv, stdin=subprocess.DEVNULL, check=False,
-                          **({"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL} if quiet else {})).returncode
+    to = {}
+    if UNATTENDED:
+        to = {"stdout": sys.stdout, "stderr": sys.stdout, "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    if quiet:
+        to.update(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return subprocess.run(argv, stdin=subprocess.DEVNULL, check=False, **to).returncode
 
 
 def _put(name, data=None):
@@ -641,9 +656,11 @@ def bring(check, shell, lists, root, epoch):
     if not files:
         if undone:
             raise _unsettled(undone)
+        keep(failing=None)
         print("  Elvar %s is the newest version." % running)
         return 0
     if check:
+        keep(failing=None)  # a good look: what failed before it no longer does
         print("  Elvar %s is available; this computer has %s. To update: elvar update" % (named, running))
         return 0
     if WINDOWS and not any(map(_beside("elvar_agent_hook")._windows_cut_off, (_home("lib"), _home()))):
@@ -656,7 +673,7 @@ def bring(check, shell, lists, root, epoch):
     finally:
         _gone(NEXT)
     with contextlib.suppress(OSError):  # it is done, whether or not that is written down
-        keep(version=named, found="newest")
+        keep(version=named, found="newest", failing=None)
     print("  Elvar is up to date: %s, from %s." % (named, running))
     return 0
 
@@ -702,13 +719,16 @@ def status():
         line += ". %s is available%s. To update: elvar update" % (found, failed)
     elif trust()[1]:
         line += ", the newest on %s%s" % (time.strftime("%d %b %Y", time.localtime(last["heard"])), failed)
+    if trust()[1]:
+        line += "\n  " + _beside("elvar_timer").line(kept())
     print(line + "\n")
     return 0
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="elvar update")
-    ap.add_argument("mode", choices=("update", "status", "install"))
+    ap.add_argument("mode", choices=("update", "status", "install", "updates", "auto"))
+    ap.add_argument("value", nargs="?", choices=("on", "ask", "off"), help="for updates")
     ap.add_argument("--check", action="store_true", help="say whether there is a newer version; change nothing")
     ap.add_argument("--shell", default="powershell", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
@@ -718,6 +738,9 @@ def main(argv=None):
     try:
         if a.mode == "install":
             return install()
+        if a.mode in ("updates", "auto"):  # the choice and the timer are elvar_timer.py's
+            timer, here = _beside("elvar_timer"), sys.modules[__name__]
+            return timer.updates(here, a.value) if a.mode == "updates" else timer.auto(here, a.shell)
         return status() if a.mode == "status" else update(a.check, a.shell)
     except KeyboardInterrupt:
         why = "it was stopped"
@@ -726,6 +749,9 @@ def main(argv=None):
         return 1
     except (Refused, OSError, ValueError, TypeError, OverflowError) as e:
         why = str(e)
+    if a.mode == "updates":
+        print("\n  %s.\n" % why, file=sys.stderr)
+        return 1
     print("\n  %s%s.\n" % ("" if a.mode == "status" else "Not updated, nothing changed: ", why), file=sys.stderr)
     return 1
 

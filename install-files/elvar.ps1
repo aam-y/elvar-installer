@@ -2,6 +2,7 @@
 #
 #     elvar connect [-Org <slug>] [-Name <name>] [-Replace] [-NoBrowser] [-Url <door>]
 #     elvar wire [-DryRun] | elvar status | elvar update [-Check] | elvar uninstall [-DryRun] [-RemoveBackups]
+#     elvar updates [on|ask|off]
 #
 # The hosted installer (get.ps1, served as https://get.elvarsystems.co.uk/install.ps1) puts this
 # file in %USERPROFILE%\.elvar\bin with an elvar.cmd beside it, and its parts in
@@ -26,6 +27,8 @@
 #              its user settings, once this machine is connected.
 #   update     the newest version Elvar signed, in place of this one, or nothing changed
 #              (elvar_update.py). -Check only says whether there is one.
+#   updates    whether that happens by itself, from a scheduled task of this user: on (the default),
+#              ask (you are told, and run update) or off. With no word, says which.
 #   uninstall  every Elvar entry out (configs restored from their backups when untouched
 #              since), then this CLI and its PATH entry. The token file is kept.
 #
@@ -35,6 +38,7 @@
 # ASCII only: Windows PowerShell 5.1 reads a BOM-less file as ANSI.
 param(
     [Parameter(Position = 0)][string]$Command = 'help',
+    [Parameter(Position = 1)][string]$Value = '',
     [string]$Org = '',
     [string]$Name = '',
     [string]$Url = '',
@@ -44,6 +48,7 @@ param(
     [switch]$NoConnect,
     [switch]$Refresh,
     [switch]$Check,
+    [string]$Python = '',
     [switch]$RemoveBackups
 )
 $ErrorActionPreference = 'Stop'
@@ -289,6 +294,7 @@ function Confirm-Connection([string]$Door, [string]$From) {
 
 function Find-Python {
     # (path) of a Python 3.9+ with ssl, or $null. The Microsoft Store's stub fails the probe.
+    if ($Python) { return $Python } # an update a timer started: its own, not whatever is on this PATH
     $probe = 'import sys, ssl; sys.exit(0 if sys.version_info >= (3, 9) else 1)'
     # the last ones by their place: one installed a moment ago is not on this window's PATH
     $mine = @(Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python3*\python.exe') -ErrorAction SilentlyContinue |
@@ -366,6 +372,7 @@ function Invoke-Update([string]$Mode) {
     if (-not $py) { Fail 'Elvar needs Python 3.9 or later. Install it: winget install Python.Python.3.13' }
     $updateArgs = @('-I', (Join-Path $Lib 'elvar_update.py'), $Mode, '--shell', (Get-Process -Id $PID).Path)
     if ($Check) { $updateArgs += '--check' }
+    if ($Value) { $updateArgs += $Value }
     & $py @updateArgs
     exit $LASTEXITCODE
 }
@@ -514,7 +521,7 @@ function Invoke-Connect {
 function Invoke-Uninstall {
     if ($DryRun) {
         Invoke-Wire 'unwire' -Dry -Purge:$RemoveBackups
-        Say "  Would also remove: $ElvarHome\bin\elvar.ps1, elvar.cmd, $ElvarHome\lib\elvar and the PATH entry."
+        Say "  Would also remove: $ElvarHome\bin\elvar.ps1, elvar.cmd, $ElvarHome\lib\elvar, the update task and the PATH entry."
         Say '  The token file would be kept.'
         Say ''
         return
@@ -576,11 +583,13 @@ switch ($Command) {
     'wire' { if ($DryRun) { Invoke-Wire 'wire' -Dry } else { Invoke-Wire 'wire' } }
     'status' { Invoke-Wire 'status'; Show-ForeignOwners; Invoke-Update 'status' }
     'update' { Invoke-Update 'update' }
+    'updates' { Invoke-Update 'updates' }
     'allowed' { Confirm-Version } # get.ps1's question
     'uninstall' { Invoke-Uninstall }
     'version' { Say "elvar $Version ($Lib)" }
     default {
         Say 'elvar connect [-Org <slug>] [-Name <name>] [-Replace] [-NoBrowser] [-Url <address>]'
+        Say 'elvar updates [on|ask|off]'
         Say 'elvar wire [-DryRun] | elvar status | elvar update [-Check] | elvar uninstall [-DryRun] [-RemoveBackups] | elvar version'
         if ($Command -ne 'help') { exit 64 }
     }

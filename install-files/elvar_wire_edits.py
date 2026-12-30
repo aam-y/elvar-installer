@@ -691,6 +691,52 @@ def token_file(fmt, raw):
         return None
 
 
+def _argvs(node):
+    """The command lines in a JSON config, however each kind of entry spells one."""
+    if isinstance(node, dict):
+        command, args = node.get("command"), node.get("args")
+        if isinstance(command, str):
+            if isinstance(args, list):
+                yield [command] + [str(a) for a in args]
+            else:
+                try:
+                    yield shlex.split(command)
+                except ValueError:
+                    pass
+        if isinstance(node.get("python"), str):  # MiMo Code's plugin options
+            yield [node["python"], "-I", ADAPTER]
+    for value in node.values() if isinstance(node, dict) else node if isinstance(node, list) else ():
+        yield from _argvs(value)
+
+
+def interpreter(raw) -> str:
+    """The Python that Elvar's entries in this config start, "" when none is read or it no longer runs: a refresh keeps it."""
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return ""
+    try:
+        argvs = list(_argvs(json.loads(text)))
+    except ValueError:  # TOML: the `command` and `args` lines, which are written as JSON spells them
+        argvs, command = [], None
+        for name, value in re.findall(r'(?m)^(command|args) = (.+)$', text):
+            try:
+                said = json.loads(value)
+                if name == "args":
+                    argvs.append([command] + said)
+                else:
+                    command = said
+                    argvs.append(shlex.split(said))
+            except (ValueError, TypeError):
+                continue
+    for argv in argvs:
+        for i, word in enumerate(argv[:-2]):
+            if (argv[i + 1] == "-I" and isinstance(word, str) and os.path.isabs(word)
+                    and any(n in str(a) for a in argv[i + 2:] for n in (BRIDGE, ADAPTER, MARK))):
+                return word if os.path.isfile(word) and os.access(word, os.X_OK) else ""
+    return ""
+
+
 def asks_first(fmt, raw) -> bool:
     """Whether this config has Elvar asked before EVERY call: the one entry that holds a call. The others only
     record, and a person or a tool can take out one and leave the rest."""

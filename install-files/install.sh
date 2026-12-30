@@ -70,6 +70,8 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "${HOME:-}" ] || { echo "install.sh: HOME is unset" >&2; exit 1; }
+# `elvar setup --python` (an update a timer started): that interpreter, not whatever `python3` this PATH has
+[ -z "${ELVAR_PYTHON:-}" ] || python3() { "$ELVAR_PYTHON" "$@"; }
 command -v python3 >/dev/null 2>&1 || {
   echo "install.sh: no python3 on PATH; the hook needs Python 3.9 or later" >&2; exit 1; }
 python3 -I -c 'import sys, ssl; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null || {
@@ -148,6 +150,17 @@ if mode == "install":
         snip = json.load(f)
     # Full paths: a repository's env settings could set PATH or HOME for the session's hooks.
     python = shlex.quote(getattr(sys, "_base_executable", "") or sys.executable)
+    if os.environ.get("ELVAR_KEEP_PYTHON"):  # a refresh: the one already named, while it runs
+        for groups in (current.get("hooks") or {}).values():
+            for h in (h for g in groups if isinstance(g, dict) for h in g.get("hooks") or [] if isinstance(h, dict)):
+                try:
+                    said = shlex.split(str(h.get("command", "")))
+                except ValueError:
+                    continue
+                for before, flag, script in zip(said, said[1:], said[2:]):  # the line may begin with `unset ...;`
+                    if (flag == "-I" and MARK in script and os.path.isabs(before)
+                            and os.path.isfile(before) and os.access(before, os.X_OK)):
+                        python = shlex.quote(before)
     hook = shlex.quote(os.path.expanduser("~/.elvar/bin/elvar_agent_hook.py_run.py"))
     for groups in snip["hooks"].values():
         for h in (h for group in groups for h in group["hooks"]):

@@ -271,6 +271,43 @@ def next_version() -> tuple[str, dict[str, bytes]]:
     return new.decode("ascii"), files
 
 
+def check_timer(home: Path, env: dict):
+    """The update timer in this system's own scheduler: taken, there, and gone again. On a CI machine alone, which is
+    thrown away: the scheduler is the account's, not this test HOME's, so elsewhere it is left alone."""
+    if not (env.get("GITHUB_ACTIONS") and (WINDOWS or sys.platform == "darwin")):
+        return
+    said = run([sys.executable, "-I", "-c", TIMER, str(home / ".elvar" / "lib" / "elvar" / "elvar_timer.py")], env,
+               "the system takes the update timer, and lets it go")
+    check("there" in said, "the scheduler had it", said)
+
+
+TIMER = """
+import getpass, importlib.util, os, subprocess, sys, time
+spec = importlib.util.spec_from_file_location("elvar_timer", sys.argv[1])
+u = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(u)
+how = u._schtasks if u.WINDOWS else u._launchd
+ask = ["schtasks", "/Query", "/TN", "%s (%s)" % (u.TASK, getpass.getuser())] if u.WINDOWS else \
+    ["launchctl", "print", "gui/%d/%s" % (os.getuid(), u.AGENT)]
+run = [u._program(), "-I", sys.argv[1].replace("elvar_timer.py", "elvar_update.py"), "auto"]
+try:
+    assert how(True, run), "not taken"
+    assert subprocess.run(ask, capture_output=True).returncode == 0, "not there"
+    if u.WINDOWS:  # an update replaces the task from inside its own run
+        name = ask[-1]
+        busy = [u._program(), "-c", "import time; time.sleep(60)"]
+        assert how(True, busy), "not taken"
+        assert subprocess.run(["schtasks", "/Run", "/TN", name], capture_output=True).returncode == 0, "did not start"
+        time.sleep(5)
+        assert how(True, busy), "not replaced while it runs"
+        subprocess.run(["schtasks", "/End", "/TN", name], capture_output=True)
+    print("there")
+finally:
+    assert how(False, run)
+assert subprocess.run(ask, capture_output=True).returncode != 0, "still there"
+"""
+
+
 def check_update(home: Path, env: dict, door: Fake):
     spec = importlib.util.spec_from_file_location("elvar_update", FILES / "elvar_update.py")
     curve = importlib.util.module_from_spec(spec)
@@ -319,6 +356,7 @@ def check_update(home: Path, env: dict, door: Fake):
     check(wired(home) == settings, "the agent tools' settings are as they were")
     check(version in run(cli(home, "version"), env, "the next version's command line starts"), "it says its version")
     check("newest version" in run(cli(home, "update"), env, "elvar update, again"), "there is nothing newer")
+    check_timer(home, env)
     door.calls.clear()
     check_hook(home, env, door)
     check_bridge(home, env, door)
