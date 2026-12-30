@@ -377,14 +377,16 @@ def check_hook(home: Path, env: dict, door: Fake):
         check("takes its permissions from its folder" in p.stdout + p.stderr
               and ('"deny"' in p.stdout or p.returncode == 2) and len(door.calls) == asked,
               "a planted token file is refused, and so is the call", p.stdout + p.stderr)
-        # the good token itself, but by the network's name for this computer's own drive
-        token = home / ".elvar" / "agent-token"
-        shared = "\\\\127.0.0.1\\%s$%s" % (token.drive[0], str(token)[2:])
+        # another token, by the network's name for this computer's own drive: the hook does not open a share, so it goes
+        # on with this computer's own token. The door knows no other, so its marker says which was sent.
+        other = home / "other-token"
+        other.write_text("elvar_at_" + "x" * 43, encoding="utf-8")
+        shared = "\\\\127.0.0.1\\%s$%s" % (other.drive[0], str(other)[2:])
         p = subprocess.run(argv, env={**env, "ELVAR_DOOR_TOKEN_FILE": shared}, input=event,
                            capture_output=True, text=True, encoding="utf-8", timeout=TIMEOUT_S)
-        check("is not on a drive of this computer" in p.stdout + p.stderr
-              and ('"deny"' in p.stdout or p.returncode == 2) and len(door.calls) == asked,
-              "a token file on the network is refused, and so is the call", p.stdout + p.stderr)
+        other.unlink()
+        check(MARKER in p.stdout and len(door.calls) > asked,
+              "a token file on the network is not read: this computer's own token is sent", p.stdout + p.stderr)
 
 
 def check_entry_environment(home: Path, argv: list, env: dict, event: str):
