@@ -360,6 +360,7 @@ PY
       echo "  If this network goes out through a web proxy, name it first:"
       echo "    export https_proxy=http://<proxy host>:<port>"
       echo "  Then run: $AGAIN"
+      echo "  If it said above that this computer is disconnected, run instead: $CONNECT --url $URL --replace"
       exit 4; }
   fi
   put_in_place

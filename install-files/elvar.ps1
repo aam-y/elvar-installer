@@ -287,9 +287,14 @@ function Confirm-Connection([string]$Door, [string]$From) {
         else { "What was here is as it was: the settings, the token and hook.conf." }
     if ($new -and -not $first) { $left += "`nThe new connection was dropped: retire it on the console's Machines page." }
     $again = if ($new -and -not $first) { "elvar connect -Url $Door -Replace" } else { 'elvar setup' }
+    if (-not $py) {  # nothing was sent, so nothing is said about Elvar not hearing
+        Fail ("NOT WORKING YET. Python 3.9 or later is missing, so no call was made and no agent tool was given the hook.`n$left`n" +
+            "Install it (winget install Python.Python.3.13), then run: $again") 4
+    }
     Fail ("NOT WORKING YET. Elvar did not hear this computer, so no agent tool was given the hook.`n$left`n" +
         "If this network goes out through a web proxy, set it in Windows' proxy settings.`n" +
-        "Then run: $again") 4
+        "Then run: $again`n" +
+        "If it said above that this computer is disconnected, run instead: elvar connect -Url $Door -Replace") 4
 }
 
 function Find-Python {

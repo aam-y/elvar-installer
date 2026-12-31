@@ -17,7 +17,7 @@ counts: an address in other hands could go on serving an earlier one.
     {"keys": <sealed>, "list": <sealed>}     a sealed text is {"signed": "<text>", "signatures": ["<base64url>", ...]}
     keys  {"ctx", "epoch", "expires", "keys": ["<point>"], "needs", "lists": ["<address>"], "minimum": {"hook"},
            "withdrawn_hook": ["<version>"]}
-    list  {"ctx", "version", "expires", "commit", "files": {"<name>": {"size", "sha256"}}}
+    list  {"ctx", "version", "expires", "commit", "files": {"<name>": {"size", "sha256"}}, "wide"}
 
 Every file is fetched before ~/.elvar/lib/elvar is replaced, in one step; update_trust.json is carried over. Then the new
 CLI brings the agent tools up to date (`elvar setup --refresh`, which every later version must keep). If any of it fails,
@@ -27,6 +27,10 @@ keeps the number and the addresses of the highest key set followed, and what the
 Where the script is wired and there is a root key, elvar_timer.py gives this account a timer that runs `auto` every six
 hours: what the person chose with `elvar updates` decides whether it updates (on, the default), only looks (ask; `elvar status` and
 the next session say a version is waiting) or does nothing (off). It writes what it did to ~/.elvar/update.log.
+
+A bad version must not reach every computer in one night, so the timer takes a new one in two steps: a computer whose
+hook.conf says `"early": true` (Elvar's own) at once, every other one from the list's `wide` on, spread over a day, or once it has been behind seven days. Three
+things wait for nothing: a person's own `elvar update`, a computer whose version was withdrawn, and a list with no `wide`.
 
 Exit codes: 0 done, or nothing newer; 1 refused or failed, nothing changed; 3 updates are not
 on yet; 5, from `install` alone, this version was withdrawn. Stdlib only, Python 3.9 or later.
@@ -45,12 +49,14 @@ import queue
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 
 LIB = os.path.dirname(os.path.abspath(__file__))
 WINDOWS = os.name == "nt"
@@ -70,6 +76,14 @@ MOST_AHEAD_S = 15 * 24 * 60 * 60
 # A key set is signed anew every week, for less than this, and its number goes up by little. So one that a thief signed
 # runs out by itself, and leaves numbers above it for the set that takes over.
 MOST_KEYS_AHEAD_S, MOST_STEP = 45 * 24 * 60 * 60, 100
+# How long a list is signed for (mantle/desktop/signing/publish.sh, DAYS), so when it was signed: its end less this.
+LISTED_S = 14 * 24 * 60 * 60
+# A `wide` later than this after the signing is not heeded, and no computer waits longer after it first saw a version, however
+# often it is signed anew: a stolen everyday key cannot hold a mend back. Then up to SPREAD_S, so that not all come at once.
+MOST_WAIT_S, SPREAD_S = 48 * 60 * 60, 24 * 60 * 60
+# Each new version starts that wait anew, so releases that follow each other closely would hold a computer back for ever.
+# One that has been behind this long, through however many versions, takes what is named, whatever its `wide`.
+BEHIND_S = 7 * 24 * 60 * 60
 MAX_SIGNATURES, MAX_FILES = 8, 40
 MAX_LIST, MAX_BYTES = 64 * 1024, 8 * 1024 * 1024
 TIMEOUT_S = 30
@@ -270,20 +284,23 @@ def learn(text, root, now, followed):
 
 
 def judge(text, root, running, now, followed):
-    """(when the list ends, the version it names, its files when it is offered to `running`, else None). `root`, `followed`
-    and what it raises are as in `learn`."""
+    """(when the list ends, the version it names, its files when it is offered to `running`, else None, from when a timer
+    may take it: 0, at once). `root`, `followed` and what it raises are as in `learn`."""
     points, needs, minimum, withdrawn, sealed = learn(text, root, now, followed)
     with _reading():
         said = _opened(sealed, CTX, points, needs)
         if not now < _number(said["expires"]) <= now + MOST_AHEAD_S:
             raise Refused(OUT_OF_DATE)
         named, has, files = version(said["version"]), version(running), _files(said["files"])
+        wide = _number(said.get("wide", 0))
         out = [v < minimum or v in withdrawn for v in (named, has)]
         # one goes back to an earlier version only from one that was withdrawn
         offered = not out[0] and (named > has or (named != has and out[1]))
         if out[1] and not offered:  # not "the newest": another address may name one that is still good
             raise Refused("this version has been withdrawn, and there is no other yet")
-        return said["expires"], said["version"], files if offered else None
+        if out[1] or wide > said["expires"] - LISTED_S + MOST_WAIT_S:
+            wide = 0
+        return said["expires"], said["version"], files if offered else None, wide
 
 
 # -- this computer --
@@ -480,8 +497,8 @@ def _why(refusals):
 
 
 def look(web, lists, root, running, followed):
-    """(the addresses that answered, that of the list signed last first; the version it names; its files or None).
-    `followed` is as in `learn`, and is to be kept also when this raises."""
+    """(the addresses that answered, that of the list signed last first; the version it names; its files or None; its
+    `wide`, as `judge` says it). `followed` is as in `learn`, and is to be kept also when this raises."""
     said = hear(web, lists, root, followed)
     # only now, when the highest key set of them all is known
     read = {address: _read(answer, judge, root, running, time.time(), followed) for address, answer in said.items()}
@@ -491,7 +508,24 @@ def look(web, lists, root, running, followed):
     # every list is signed for as long as any other, so the one that ends last was signed last
     best = max(good, key=lambda address: good[address][0])
     answered = [a for a, answer in said.items() if a != best and not isinstance(answer, Refused)]
-    return [best, *answered], good[best][1], good[best][2]
+    return [best, *answered], good[best][1], good[best][2], good[best][3]
+
+
+def later(named, running, wide, now):
+    """Until when the timer of a computer that is not early leaves the version `named` alone: 0, not at all."""
+    if not wide or _beside("elvar_mcp_bridge")._hook_conf()[0].get("early") is True:
+        return 0
+    seen = kept().get("seen")
+    if not (isinstance(seen, list) and len(seen) == 2 and seen[0] == named and type(seen[1]) is int and seen[1] <= now):
+        seen = [named, now]
+        keep(seen=seen)
+    behind = kept().get("behind")  # since when the version here has not been the newest
+    if not (isinstance(behind, list) and len(behind) == 2 and behind[0] == running and type(behind[1]) is int and behind[1] <= now):
+        behind = [running, now]
+        keep(behind=behind)
+    spread = zlib.crc32(("%s %s %s" % (socket.gethostname(), _home(), named)).encode()) % SPREAD_S
+    until = min(min(wide, seen[1] + MOST_WAIT_S) + spread, behind[1] + BEHIND_S)
+    return until if until > now else 0
 
 
 def fetch(web, lists, named, files, into):
@@ -647,7 +681,7 @@ def bring(check, shell, lists, root, epoch):
             _gone(OLD)
     followed = last_followed(epoch)
     try:
-        answered, named, files = look(web, lists, root, running, followed)
+        answered, named, files, wide = look(web, lists, root, running, followed)
     except Refused:
         keep(**followed, looked=int(time.time()))  # what the last good look found still stands
         raise
@@ -656,12 +690,18 @@ def bring(check, shell, lists, root, epoch):
     if not files:
         if undone:
             raise _unsettled(undone)
-        keep(failing=None)
+        keep(failing=None, behind=None)
         print("  Elvar %s is the newest version." % running)
         return 0
     if check:
         keep(failing=None)  # a good look: what failed before it no longer does
         print("  Elvar %s is available; this computer has %s. To update: elvar update" % (named, running))
+        return 0
+    until = later(named, running, wide, now) if UNATTENDED else 0
+    if until:
+        keep(failing=None)
+        print("  Elvar %s is available; by itself this computer takes it from %s. To have it now: elvar update"
+              % (named, time.strftime("%d %b %Y %H:%MZ", time.gmtime(until))))
         return 0
     if WINDOWS and not any(map(_beside("elvar_agent_hook")._windows_cut_off, (_home("lib"), _home()))):
         raise Refused("%s is open to others on this computer. Run the installer again: %s" % (_home("lib"), INSTALL))
@@ -673,7 +713,7 @@ def bring(check, shell, lists, root, epoch):
     finally:
         _gone(NEXT)
     with contextlib.suppress(OSError):  # it is done, whether or not that is written down
-        keep(version=named, found="newest", failing=None)
+        keep(version=named, found="newest", failing=None, behind=None)
     print("  Elvar is up to date: %s, from %s." % (named, running))
     return 0
 
