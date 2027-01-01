@@ -28,11 +28,13 @@ PROGRAM = re.compile(r"(?:^|[/\\])elvar-hook(?:\.exe)?(?=$|[\"'\s])")
 SCRIPT = re.compile(r"\.elvar/+(?:lib/+elvar|bin)/+elvar_(?:agent_hook|harness|mcp_bridge|mimo_plugin)\.")
 SERVER = "elvar"
 # Claude Code's events on Windows, and the hook's name for each (claude-code/hooks.snippet.json's
-# list, which a test holds this to), each with the 30 s that snippet sets.
+# list, which a test holds this to), each with the 30 s that snippet sets; the script's `pre` has the
+# snippet's longer timeout and its wait for a held call (elvar_agent_hook.py WAIT_ARG).
 CLAUDE_EVENTS = (("SessionStart", "session-start"), ("UserPromptSubmit", "prompt"),
                  ("PreToolUse", "pre"), ("PostToolUse", "post"),
                  ("PostToolUseFailure", "post-failure"), ("SessionEnd", "session-end"))
 CLAUDE_TIMEOUT_S = 30
+CLAUDE_PRE_TIMEOUT_S, CLAUDE_WAIT = 300, ("--wait-s", "240")
 CLAUDE_ENV = ("ELVAR_AGENT_HOOK_SOURCE", "ELVAR_DOOR_TOKEN_FILE")
 CLAUDE_CERTIFICATE = ("CLAUDE_CODE_CLIENT_CERT", "CLAUDE_CODE_CLIENT_KEY")
 # what a person who pays for the models another way has set (mantle/bootstrap/settings.py's lists)
@@ -349,16 +351,19 @@ def _claude_entry(h, event):
     # imported. utf8: Windows' own code page would garble what the hook prints. The app's entry has a
     # shell where there is one: it does not rest on this Claude Code's version, which an app started
     # from the desktop often cannot ask, as `claude` is not on its PATH.
+    timeout = CLAUDE_TIMEOUT_S
     if h["program"] and h["shell"]:
         entry = {"command": _guarded(h["program"], "claude-code", event)}
     elif h["program"]:
         entry = {"command": h["program"], "args": ["claude-code", event]}
     else:
         # the script's on Windows: elsewhere it is a shell line of its own, and the app clears these itself
-        command, args = cleared([h["python"], "-I", "-X", "utf8", h["hook"], event],
+        wait = CLAUDE_WAIT if event == "pre" else ()
+        command, args = cleared([h["python"], "-I", "-X", "utf8", h["hook"], event, *wait],
                                 ("||", "exit", "2") if event == "pre" else ())
         entry = {"command": command, "args": args}
-    entry = dict({"type": "command"}, timeout=CLAUDE_TIMEOUT_S, **entry)
+        timeout = CLAUDE_PRE_TIMEOUT_S if wait else timeout
+    entry = dict({"type": "command"}, timeout=timeout, **entry)
     if event == "pre":
         entry["onFailure"] = "block"
     return entry

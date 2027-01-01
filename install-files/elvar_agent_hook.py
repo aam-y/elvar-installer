@@ -259,6 +259,23 @@ SESSION_KEY = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 REFUSED_DIR = "refused"
 REFUSED_TTL_S = 86400.0
 REFUSED_REASON = "refused by Elvar before it ran, so it did not run"
+# A CALL AN ADMIN CAN APPROVE WAITS FOR THE ANSWER. With `--wait-s N` on `pre`'s command line (only
+# a wiring whose hook timeout leaves room for it says so: the snippet's 300 s), the hook asks the
+# door which of this computer's calls still wait, and once this one's hold is no longer among them
+# sends the call once more: the door then allows it once, refuses it or holds it again. Anything
+# else, a wait that ran out included, is the refusal of before. The second send is a new call to the
+# record, as an agent's own retry is: its id carries RESENT_SUFFIX, and RESENT_DIR tells the post.
+# A connected app's tool is not waited on: its id pairs the call with the gateway's row of it.
+WAIT_ARG = "--wait-s"
+WAIT_MAX_S = 240.0
+WAIT_POLL_S = 5.0  # the first question; after it the door's own `poll_after_s`, inside these
+WAIT_POLL_RANGE_S = (2.0, 30.0)
+RESENT_DIR = "resent"
+RESENT_SUFFIX = ".w"
+UNWAITED_TOOLS = "mcp__elvar__"
+TOOL_USE_ID_MAX = 128  # the door's
+_WAIT_S = [0.0]  # what this event's command line says
+_WAITED = [0.0]  # seconds this `pre` spent waiting for a person, left out of what it cost
 # The answers that end the session for good: a revoked token, and a result carrying `stop` (a
 # person stopped this one session). The business's stop (`stop`, a 403 with `checkpoint`) refuses
 # every call and prompt while it lasts and ends no session: it lasts until the Resume.
@@ -659,7 +676,7 @@ def _redact(text: str) -> str:
 
 def _state_dir() -> str:
     path = _named_path("ELVAR_AGENT_HOOK_STATE") or _own_path(DEFAULT_STATE)
-    for sub in ("", "stopped", "sessions", REFUSED_DIR, ENDED_401_DIR):
+    for sub in ("", "stopped", "sessions", REFUSED_DIR, RESENT_DIR, ENDED_401_DIR):
         d = os.path.join(path, sub)
         if not os.path.isdir(d):
             os.makedirs(d, mode=0o700, exist_ok=True)
@@ -757,12 +774,28 @@ def _goes_on(cfg: dict, state: str, key: str, payload: dict, deadline: float) ->
         sys.stderr.write(_redact("Elvar: the server's answer could not be kept: %s\n" % exc))
 
 
-def _refused_path(state: str, key: str, tool_use_id):
+def _refused_path(state: str, key: str, tool_use_id, folder: str = REFUSED_DIR):
     """Where `pre` marks a call of this session it refused; None when the call has no id."""
     if not isinstance(tool_use_id, str) or not tool_use_id:
         return None
     name = hashlib.sha256(("%s\0%s" % (key, tool_use_id)).encode("utf-8", "surrogatepass"))
-    return os.path.join(state, REFUSED_DIR, name.hexdigest()[:40])
+    return os.path.join(state, folder, name.hexdigest()[:40])
+
+
+def _mark_call(state: str, key: str, tool_use_id, folder: str) -> None:
+    """Leave this call's marker for its post, and prune those no post spent."""
+    path = _refused_path(state, key, tool_use_id, folder)
+    if path is None:
+        return
+    _write_private(path, json.dumps({"at": _now()}))
+    cut = time.time() - REFUSED_TTL_S
+    with os.scandir(os.path.dirname(path)) as entries:
+        for entry in entries:
+            try:
+                if entry.stat(follow_symlinks=False).st_mtime < cut:
+                    os.unlink(entry.path)
+            except OSError:
+                pass
 
 
 def _remember_refused(payload: dict) -> None:
@@ -771,26 +804,15 @@ def _remember_refused(payload: dict) -> None:
     try:
         key = _session_key(payload)
         state = _state_dir()
-        path = _refused_path(state, key, payload.get("tool_use_id"))
-        if path is None:
-            return
-        _write_private(path, json.dumps({"at": _now()}))
-        cut = time.time() - REFUSED_TTL_S
-        with os.scandir(os.path.join(state, REFUSED_DIR)) as entries:
-            for entry in entries:
-                try:
-                    if entry.stat(follow_symlinks=False).st_mtime < cut:
-                        os.unlink(entry.path)
-                except OSError:
-                    pass
+        _mark_call(state, key, payload.get("tool_use_id"), REFUSED_DIR)
     except Exception as exc:  # noqa: BLE001 - the refusal stands; only the marker is lost
         sys.stderr.write(_redact("Elvar: a refused call could not be remembered: %s\n"
                                  % type(exc).__name__))
 
 
-def _refused_here(state: str, key: str, tool_use_id) -> bool:
+def _refused_here(state: str, key: str, tool_use_id, folder: str = REFUSED_DIR) -> bool:
     """Whether `pre` refused this call. The marker is spent: a call has one post."""
-    path = _refused_path(state, key, tool_use_id)
+    path = _refused_path(state, key, tool_use_id, folder)
     if path is None or not os.path.lexists(path):
         return False
     try:
@@ -990,7 +1012,9 @@ def _record_time(outcome: str) -> None:
     call's answer: whatever goes wrong here is dropped."""
     try:
         line = {"ts": _now(), "session_key": _session_key(_read_event()), "outcome": outcome,
-                "boot_ms": round(_BOOT_S * 1000), "hook_ms": round((time.monotonic() - _T0) * 1000),
+                "boot_ms": round(_BOOT_S * 1000),
+                "hook_ms": round((time.monotonic() - _T0 - _WAITED[0]) * 1000),
+                "wait_ms": round(_WAITED[0] * 1000),
                 "door_ms": round(sum(_DOOR_S) * 1000), "door_calls": len(_DOOR_S)}
         path = os.path.join(_state_dir(), TIMING_FILE)
         try:
@@ -1890,6 +1914,66 @@ def _held(value: dict, row: dict) -> int:
     return _deny(_reason(value, HOLD_WAITING), decision="ask")
 
 
+def _wait_s(args: list) -> float:
+    """What `--wait-s N` on the command line asks for, never more than WAIT_MAX_S; 0 for no wait."""
+    try:
+        asked = float(args[args.index(WAIT_ARG) + 1])
+    except (ValueError, IndexError):
+        return 0.0
+    return min(asked, WAIT_MAX_S) if asked > 0 else 0.0  # NaN is not > 0
+
+
+def _waitable(value: dict, row: dict) -> str:
+    """The id of the hold this held call may wait on, or "". Only one an admin can approve in Elvar:
+    any other is answered at the keyboard, or by nobody."""
+    hold = value.get("hold")
+    if not (_WAIT_S[0] and isinstance(hold, dict) and hold.get("approvable") is True):
+        return ""
+    hold_id, call = hold.get("id"), row["tool_use_id"]
+    if not (isinstance(hold_id, str) and HOLD_ID.fullmatch(hold_id)):
+        return ""
+    if not (isinstance(call, str) and 0 < len(call) <= TOOL_USE_ID_MAX - len(RESENT_SUFFIX)):
+        return ""
+    if row["truncated"] or len(row["target"]) >= TARGET_MAX or row["tool"].startswith(UNWAITED_TOOLS):
+        return ""
+    return "" if _under_cursor() else hold_id
+
+
+def _answered_hold(cfg: dict, hold_id: str, began: float) -> bool:
+    """Wait until `hold_id` is not among this computer's waiting calls. False when the time ran out,
+    or the door will not say (an old door, a token that names no computer, an answer not in shape)."""
+    asked = dict(cfg, path=cfg["path"].split("?")[0].rstrip("/") + "/connect/holds")
+    started = time.monotonic()
+    # Counted from when `pre` began, so what the door took before the hold comes out of the wait and
+    # the hook's timeout is never reached. The wall clock too: a computer that slept has used that
+    # timeout, which `monotonic` misses.
+    until = began + _WAIT_S[0]
+    wall_until = time.time() + until - started
+    pause = WAIT_POLL_S
+    try:
+        while True:
+            left = min(until - time.monotonic(), wall_until - time.time())
+            if left <= 0:
+                return False
+            time.sleep(min(pause, left))
+            left = min(until - time.monotonic(), wall_until - time.time())
+            status, raw = _post(asked, b"{}", min(max(left, 1.0), cfg["timeout"]))
+            if status == 200:
+                try:
+                    answer = _json_body(raw)
+                    waiting = [h["id"] for h in answer["data"]]
+                    pause = min(max(float(answer.get("poll_after_s", WAIT_POLL_S)),
+                                    WAIT_POLL_RANGE_S[0]), WAIT_POLL_RANGE_S[1])
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    return False
+                if hold_id not in waiting:
+                    return True
+            elif status is not None and status != 429 and status < 500:
+                return False
+    finally:
+        _WAITED[0] += time.monotonic() - started
+
+
 def _raw_event() -> bytes:
     if not _RAW:
         _RAW.append(sys.stdin.buffer.read())
@@ -2005,15 +2089,33 @@ def _pre() -> int:
     said = {"runs_command": True} if "runs_command" in policy["takes"] and _runs_command(tool, tool_input) else {}
     kind, value = _act(cfg, state, dict(row, **said), deadline)
     answered()
+
+    def verdict_of(value):
+        # Governed V1's `verdict` is obeyed; a door that predates it answers `decision` alone.
+        if "verdict" in value:
+            return value.get("verdict")
+        return value.get("decision") if value.get("decision") in ("allow", "deny") else None
+
+    # a held call arrives as `hold`, or as `deny` with its hold from a door that was not told the
+    # session's mode; a `final` deny has no pending hold to wait on
+    held = kind == "ok" and verdict_of(value) in ("hold", "deny") and value.get("final") is not True
+    hold_id = _waitable(value, row) if held else ""
+    if hold_id and _answered_hold(cfg, hold_id, started):
+        try:
+            _mark_call(state, key, row["tool_use_id"], RESENT_DIR)
+        except OSError as exc:  # its post could not be told: not sent again, refused as held
+            sys.stderr.write("Elvar: the call could not be sent again: %s\n" % type(exc).__name__)
+        else:
+            again = dict(row, tool_use_id=row["tool_use_id"] + RESENT_SUFFIX, ts=_now(), **said)
+            second, answer = _act(cfg, state, again, time.monotonic() + cfg["timeout"])
+            # what is not an answer leaves the call as it was: held, and not run
+            if second == "stop" or second in ENDS or (second == "ok" and verdict_of(answer) is not None):
+                kind, value = second, answer
     if kind == "ok":
-        # Governed V1's `verdict` is obeyed; a door that predates it answers `decision` alone,
-        # which is allow or deny only. A hold arrives as `decision: deny` with `verdict: hold`,
+        # A door that predates `verdict` answers allow or deny only. A hold arrives as `decision: deny` with `verdict: hold`,
         # so an old reader refuses it. In the door's log-only mode the verdict is allow and its
         # `would` is the door's own business: the call runs and nothing is said.
-        if "verdict" in value:
-            verdict = value.get("verdict")
-        else:
-            verdict = value.get("decision") if value.get("decision") in ("allow", "deny") else None
+        verdict = verdict_of(value)
         if verdict == "allow":
             return 0
         if verdict == "deny":
@@ -2052,6 +2154,8 @@ def _post_event(failed: bool) -> int:
            "act_class": _classify(policy, tool, tool_input)[0] if policy else None,
            "tool_use_id": payload.get("tool_use_id"), "ts": _now(),
            "outcome": "failure" if failed else RAN[0]}
+    if _refused_here(state, key, payload.get("tool_use_id"), RESENT_DIR):
+        row["tool_use_id"] += RESENT_SUFFIX  # the call that was allowed is the one sent again
     if _refused_here(state, key, payload.get("tool_use_id")):
         # `pre` refused it, so it never ran: no hash, and its hold stays for an admin (REFUSED_DIR)
         row["reason"] = REFUSED_REASON
@@ -2620,6 +2724,7 @@ def _ran_through_fault(why: str) -> bool:
 def main(argv: list) -> int:
     event = argv[1] if len(argv) > 1 else ""
     _NO_OFF[0] = NO_OFF_ARG in argv[2:]
+    _WAIT_S[0], _WAITED[0] = _wait_s(argv[2:]), 0.0
     del _RAW[:], _NOTICE[:], _SAID[:], _DOOR_S[:]
     try:
         if event == "check":
