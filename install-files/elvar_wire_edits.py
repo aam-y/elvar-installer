@@ -35,6 +35,8 @@ CLAUDE_EVENTS = (("SessionStart", "session-start"), ("UserPromptSubmit", "prompt
                  ("PostToolUseFailure", "post-failure"), ("SessionEnd", "session-end"))
 CLAUDE_TIMEOUT_S = 30
 CLAUDE_PRE_TIMEOUT_S, CLAUDE_WAIT = 300, ("--wait-s", "240")
+# shown while `pre` runs: without it a held call is silent for as long as the wait
+CLAUDE_WAIT_SAYS = "Elvar is checking this call. A held one can wait up to 4 minutes for an admin."
 CLAUDE_ENV = ("ELVAR_AGENT_HOOK_SOURCE", "ELVAR_DOOR_TOKEN_FILE")
 CLAUDE_CERTIFICATE = ("CLAUDE_CODE_CLIENT_CERT", "CLAUDE_CODE_CLIENT_KEY")
 # what a person who pays for the models another way has set (mantle/bootstrap/settings.py's lists)
@@ -362,7 +364,8 @@ def _claude_entry(h, event):
         command, args = cleared([h["python"], "-I", "-X", "utf8", h["hook"], event, *wait],
                                 ("||", "exit", "2") if event == "pre" else ())
         entry = {"command": command, "args": args}
-        timeout = CLAUDE_PRE_TIMEOUT_S if wait else timeout
+        if wait:
+            timeout, entry["statusMessage"] = CLAUDE_PRE_TIMEOUT_S, CLAUDE_WAIT_SAYS
     entry = dict({"type": "command"}, timeout=timeout, **entry)
     if event == "pre":
         entry["onFailure"] = "block"
