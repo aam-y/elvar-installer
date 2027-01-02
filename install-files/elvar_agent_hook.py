@@ -1668,7 +1668,7 @@ MASK_SHAPES = re.compile(
     r"|npm_[A-Za-z0-9]{30,}|sb_secret_[A-Za-z0-9._-]{8,}|sbp_[A-Za-z0-9]{20,}"
     r"|SG\.[A-Za-z0-9_-]{16,}[A-Za-z0-9._-]*"
     r"|(?<![A-Za-z0-9])(?:re|cal)_[A-Za-z0-9]{20,}|AGE-SECRET-KEY-1[0-9A-Z]{20,}"
-    r"|elvar_mcp_[A-Za-z0-9_-]{8,}|elv_(?:ak|sk|pk)_[A-Za-z0-9_-]{8,}|(?<![A-Za-z0-9])eh_[A-Za-z0-9_-]{16,}"
+    r"|elvar_mcp_[A-Za-z0-9_-]{8,}|elv_(?:ak|sk|pk|as)_[A-Za-z0-9_-]{8,}|(?<![A-Za-z0-9])eh_[A-Za-z0-9_-]{16,}"
     r"|(?<![A-Za-z0-9])egw_[A-Za-z0-9_-]{16,}|elvar_dc_[A-Za-z0-9_-]{16,}"
     r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)?")
 # A long run of capitals, small letters and digits together: no word or hash is one. A folder can
